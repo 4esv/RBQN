@@ -1624,9 +1624,8 @@ fn take_under(f: B, k: B, x: B, drop: bool) -> B {
         }
         let mut take_starts: Vec<usize> = Vec::with_capacity(rank);
         let mut take_lens: Vec<usize> = Vec::with_capacity(rank);
-        for i in 0..rank {
+        for (i, &si) in xa.shape.iter().enumerate().take(rank) {
             let ki = ka.get(i).unwrap_or_else(|e| rbqn_core::error::throw_bqn(e)).o2f();
-            let si = xa.shape[i];
             let abs_ki = ki.abs() as usize;
             if abs_ki > si {
                 rbqn_core::error::throw(format!(
