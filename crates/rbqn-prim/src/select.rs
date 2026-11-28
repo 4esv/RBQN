@@ -324,9 +324,7 @@ pub fn select_c2(w: B, wa: Option<&BqnArr>, _x: B, xa: Option<&BqnArr>) -> Resul
             out_shape.extend_from_slice(sh);
         }
         // Trailing axes of x (beyond what w covers)
-        for k in n_axes..arr_rank {
-            out_shape.push(arr.shape[k]);
-        }
+        out_shape.extend_from_slice(&arr.shape[n_axes..arr_rank]);
 
         // Validate: each axis index fits within x's axis
         for (a, indices) in axis_indices.iter().enumerate() {
