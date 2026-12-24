@@ -149,7 +149,7 @@ jobs:
 
   miri:
     # NOTE: the unsafe code lives in rbqn-core (stack probe), rbqn-prim (sort kernels)
-    # and rbqn-vm (frame/scope pools, ScRef, bytecode decode); Miri checks all three.
+    # and rbqn-vm (frame/scope pools, bytecode decode); Miri checks all three.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
