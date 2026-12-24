@@ -22,17 +22,18 @@ fn structural_derived_objects_are_shared() {
     };
     grown(10);
     let (small, big) = (grown(10), grown(1010));
-    assert!(big - small < 100, "1000 more calls built {} more derived objects", big - small);
+    let more = big.saturating_sub(small);
+    assert!(more < 100, "1000 more calls built {more} more derived objects");
 
-    // Compiling `1` through the self-hosted compiler: 1309 derived objects per call
-    // before #174, 684 after (the rest have array operands or fresh closures).
+    // Compiling `1` through the self-hosted compiler: 1309 new ids per call before #174,
+    // now what it builds is freed and its ids are used again.
     fmt(&b, "1");
     let before = derived_allocated();
     for _ in 0..20 {
         fmt(&b, "1");
     }
     let per = (derived_allocated() - before) / 20;
-    assert!(per < 900, "one eval of `1` built {per} derived objects");
+    assert!(per < 10, "one eval of `1` took {per} new derived ids");
 
     // Sharing keeps the semantics: equal parts are equal, different parts are not,
     // and an array operand is never a key (a freed array's address can be reused).

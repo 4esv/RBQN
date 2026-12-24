@@ -3,7 +3,7 @@
 //!
 //! Reports wall time per call, heap bytes still allocated per call (a counting
 //! global allocator), host arrays still live per call (`live_arrays`), derived
-//! objects allocated per call, and process RSS before and after.
+//! objects retained per call, and process RSS before and after.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Instant;

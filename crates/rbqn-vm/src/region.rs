@@ -110,3 +110,69 @@ fn unreached(mut todo: Vec<B>, arrays: &mut RegionArrays, derived: Vec<u64>) -> 
     }
     Some(dead.into_iter().collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::{Body, Comp, CompKind};
+    use crate::scope::Scope;
+    use rbqn_core::array::BqnArr;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    fn block(objs: Vec<B>) -> Arc<Block> {
+        let n = B::SENTINEL;
+        let comp = Comp { src: n, fullpath: n, indices: n, name_list: n, objs, kind: CompKind::Unknown, block_am: 0 };
+        Arc::new(Block {
+            comp: Arc::new(comp), ty: 0, imm: false, bc: vec![], map: vec![], blocks: vec![], body_count: 0,
+            bodies: vec![], dy_body: None, inv_m_body: None, inv_x_body: None, inv_w_body: None,
+        })
+    }
+
+    fn scope() -> Rc<Scope> {
+        Rc::new(Scope::new(Arc::new(Body::new(2, 0, 4, 2)), None, 2, &[]))
+    }
+
+    fn list(n: usize) -> B {
+        rbqn_core::tag_arr(BqnArr::new_vec_f64(vec![0.5; n]))
+    }
+
+    /// Runs one region: a closure and an array in the scope the closure holds (a cycle), a
+    /// result holding a nested array, and, if given, a store into `old`. Returns the block,
+    /// the closure's id and the state of its scope afterwards (dropped or not).
+    fn compile(old: Option<&Rc<Scope>>) -> (Arc<Block>, u64, bool) {
+        let mut seen = None;
+        // SAFETY: test only: the closure's id and a weak reference to its scope escape.
+        let (b, id) = unsafe {
+            run(|| {
+                let sc = scope();
+                let f = derive::m_fun_block(block(vec![]), sc.clone());
+                sc.var_set(0, f);
+                sc.var_set(1, list(3));
+                if let Some(old) = old {
+                    old.var_set(0, sc.var_get(1));
+                }
+                seen = Some(Rc::downgrade(&sc));
+                let kept = rbqn_core::tag_arr(BqnArr::from_b_vec(vec![list(4), derive::m_atop(B::SENTINEL, B::m_f64(1.0))]));
+                Ok::<_, ()>((block(vec![kept]), derive::derived_id(f)))
+            })
+        }
+        .unwrap();
+        (b, id, seen.unwrap().strong_count() == 0)
+    }
+
+    #[test]
+    fn frees_cycles_keeps_the_result_and_yields_to_an_escape() {
+        let (b, id, freed) = compile(None);
+        assert!(freed && derive::try_get_derived(id).is_none(), "the closure and its scope are gone");
+        let kept = rbqn_core::get_arr(b.comp.objs[0]).unwrap();
+        assert_eq!(rbqn_core::get_arr(kept.get(0).unwrap()).unwrap().ia(), 4);
+        assert!(derive::try_get_derived(derive::derived_id(kept.get(1).unwrap())).is_some());
+
+        // A store into a scope older than the region: nothing is freed.
+        let old = scope();
+        let (_, id, freed) = compile(Some(&old));
+        assert!(!freed && derive::try_get_derived(id).is_some());
+        assert_eq!(rbqn_core::get_arr(old.var_get(0)).unwrap().ia(), 3);
+    }
+}

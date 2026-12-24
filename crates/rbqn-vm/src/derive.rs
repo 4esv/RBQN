@@ -168,7 +168,8 @@ pub struct Derived {
 
 static DERIVED_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Derived objects allocated so far on any thread (ids are never reused).
+/// Derived-object ids handed out so far on any thread. An object that takes over a freed
+/// id (`free_derived`) does not count: this is the most that were ever alive.
 pub fn derived_allocated() -> u64 {
     DERIVED_COUNTER.load(std::sync::atomic::Ordering::Relaxed) - 1
 }
@@ -192,6 +193,19 @@ pub(crate) fn free_derived(ids: &[u64]) {
     let gone: Vec<_> = DERIVED_STORE.with(|s| {
         let mut s = s.borrow_mut();
         ids.iter().map(|&i| s[i as usize].take()).collect()
+    });
+    // Stale hash-cons entries would only be misses; removing them bounds the table.
+    STRUCT_DERIVED.with(|t| {
+        let mut t = t.borrow_mut();
+        for (d, &i) in gone.iter().zip(ids) {
+            if let Some(d) = d
+                && let Some(tag) = structural_tag(&d.kind)
+                && let std::collections::hash_map::Entry::Occupied(e) = t.entry(structural_key(tag, d.f, d.g, d.h))
+                && *e.get() == i
+            {
+                e.remove();
+            }
+        }
     });
     drop(gone);
     SCALAR_OP.with(|t| {
@@ -540,22 +554,30 @@ fn stable_part(b: B) -> bool {
     b.0 == B::SENTINEL.0 || b.is_f64() || b.is_c32() || b.is_fun() || b.is_md()
 }
 
+fn structural_tag(kind: &DerivedKind) -> Option<u64> {
+    match kind {
+        DerivedKind::Fork => Some(0),
+        DerivedKind::Atop => Some(1),
+        DerivedKind::Md1D => Some(2),
+        DerivedKind::Md2D => Some(3),
+        _ => None,
+    }
+}
+
+/// One u64 key: mix the four parts (IdMap hashes u64 keys). A hit is checked against the
+/// parts of the object, so a hash collision can never alias two objects.
+fn structural_key(tag: u64, f: B, g: B, h: B) -> u64 {
+    [tag, f.0, g.0, h.0].iter().fold(0x243F_6A88_85A3_08D3u64, |k, &p| {
+        (k ^ p).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)
+    })
+}
+
 fn m_structural(kind: DerivedKind, f: B, g: B, h: B) -> u64 {
-    let tag = match kind {
-        DerivedKind::Fork => 0u64,
-        DerivedKind::Atop => 1,
-        DerivedKind::Md1D => 2,
-        DerivedKind::Md2D => 3,
-        _ => unreachable!("m_structural: {kind:?}"),
-    };
+    let tag = structural_tag(&kind).unwrap_or_else(|| unreachable!("m_structural: {kind:?}"));
     if !(stable_part(f) && stable_part(g) && stable_part(h)) {
         return store_derived(Derived { kind, f, g, h, bl: None, sc: None });
     }
-    // One u64 key: mix the four parts (IdMap hashes u64 keys); the stored entry
-    // keeps the full parts so a hash collision can never alias two objects.
-    let key = [tag, f.0, g.0, h.0].iter().fold(0x243F_6A88_85A3_08D3u64, |k, &p| {
-        (k ^ p).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)
-    });
+    let key = structural_key(tag, f, g, h);
     let parts = (f.0, g.0, h.0);
     if let Some(id) = STRUCT_DERIVED.with(|t| t.borrow().get(&key).copied())
         && let Some(d) = try_get_derived(id)

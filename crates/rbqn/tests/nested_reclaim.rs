@@ -69,4 +69,26 @@ fn nested_elements_are_owned_released_and_stay_readable() {
     // HashMap values and error results holding lists.
     assert_eq!(fmt(&b, "m ← ⟨\"k\"⟩ •HashMap ⟨⟨↕2, ↕3⟩⟩ ⋄ ≠¨ m.Get \"k\""), "⟨ 2 3 ⟩");
     assert_eq!(fmt(&b, "{𝕩 ⋄ l ← ⟨↕2, ↕3⟩ ⋄ 1+\"a\" ⋄ l}⎊{𝕩 ⋄ ⟨↕4⟩} 0"), "⟨ ⟨ 0 1 ⟩ ⟨ 0 1 2 ⟩ ⟩");
+
+    // A compile frees all it made except what its block refers to: constants, operators
+    // built by the compiler's name resolver, closures and namespaces outlive later compiles.
+    let run = b.eval("{•BQN 𝕩}").unwrap();
+    let text = |s: &str| b.call1(&run, &b.string(s)).unwrap();
+    let list = b.eval("⟨\"ab\", ⟨\"cd\", 'e'⟩, 1.5‿2⟩").unwrap();
+    let ns = text("{a←\"xy\" ⋄ F⇐{a∾𝕩} ⋄ b⇐⌽a}");
+    let shout = text("{𝕩 ⋄ t←\"!?\" ⋄ {𝕩∾t}} 0");
+    let sys = b.eval("⟨•Fmt, •math.Sin, +´∘×⟩").unwrap();
+    for i in 0..50 {
+        assert_eq!(fmt(&b, &format!("•BQN \"{i}+≠\"\"abc\"\"\"")), (i + 3).to_string());
+        assert!(b.eval("1 + ").is_err() && b.eval("⟨1,2⟩+⟨1,2,3⟩").unwrap_err().site.is_some());
+    }
+    assert_eq!(list.fmt(), "⟨ \"ab\" ⟨ \"cd\" 'e' ⟩ ⟨ 1.5 2 ⟩ ⟩");
+    assert_eq!(b.call1(&ns.field("f").unwrap(), &b.string("z")).unwrap().fmt(), "\"xyz\"");
+    assert_eq!(ns.field("b").unwrap().fmt(), "\"yx\"");
+    assert_eq!(b.call1(&shout, &b.string("hey")).unwrap().fmt(), "\"hey!?\"");
+    let apply = b.eval("{F‿G‿H 𝕊 𝕩: ⟨F 𝕩, G 0, 𝕩 H 𝕩⟩}").unwrap();
+    assert_eq!(b.call2(&apply, &sys, &b.list_f64(&[1.0, 2.0])).unwrap().fmt(), "⟨ \"⟨ 1 2 ⟩\" 0 5 ⟩");
+    // An evaluator keeps its variables from line to line.
+    let line = b.eval("r ← •ReBQN {repl⇐\"loose\"} ⋄ R \"v ← ⟨\"\"k\"\", ↕3⟩ ⋄ w ← 7\" ⋄ r").unwrap();
+    assert_eq!(b.call1(&line, &b.string("w ↩ w+1 ⋄ v∾⟨w⟩")).unwrap().fmt(), "⟨ \"k\" ⟨ 0 1 2 ⟩ 8 ⟩");
 }
