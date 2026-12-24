@@ -38,6 +38,7 @@ std::thread_local! {
 }
 
 pub fn store_ns(ns: NS) -> B {
+    rbqn_core::arrstore::region_escape(); // the store never lets go of a namespace
     let id = NS_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let ns = std::rc::Rc::new(ns);
     NS_STORE.with(|s| s.borrow_mut().insert(id, ns));

@@ -192,6 +192,123 @@ pub fn births_release() {
     }
 }
 
+// Region reclamation (#161, #174): one call whose every allocation is logged can give all
+// of it back at once, cycles included, when nothing it made got out except through values
+// the caller names. The self-hosted compiler is that call: its closures capture the scopes
+// that hold them, so no count of its arrays ever reaches zero. This module logs births and
+// deaths and frees; `rbqn_vm::region` decides what is reachable and raises `region_escape`
+// wherever a value can enter storage older than the region.
+std::thread_local! {
+    static REGION_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REGION_ESCAPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Array addresses in event order: a birth is the address, a death the address | 1.
+    static REGION_LOG: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline(always)]
+fn region_log(event: usize) {
+    if REGION_ON.with(|r| r.get()) {
+        region_push(event);
+    }
+}
+
+/// Out of line: `region_log` is inlined wherever an array is dropped.
+#[cold]
+#[inline(never)]
+fn region_push(event: usize) {
+    REGION_LOG.with(|l| l.borrow_mut().push(event));
+}
+
+/// The array at `a` is being dropped (called by `BqnArr::drop`).
+#[inline(always)]
+pub(crate) fn region_death(a: *const BqnArr) {
+    region_log(a.addr() | 1);
+}
+
+/// Start logging this thread's arrays. False (and no change) inside another region:
+/// everything then belongs to the outer one.
+pub fn region_begin() -> bool {
+    if REGION_ON.with(|r| r.replace(true)) {
+        return false;
+    }
+    REGION_ESCAPED.with(|e| e.set(false));
+    REGION_LOG.with(|l| l.borrow_mut().clear());
+    true
+}
+
+/// True while a region is open on this thread.
+#[inline(always)]
+pub fn region_active() -> bool {
+    REGION_ON.with(|r| r.get())
+}
+
+/// A value may have been stored somewhere that outlives the open region, so nothing the
+/// region made is freed. No-op when no region is open.
+#[cold]
+pub fn region_escape() {
+    REGION_ESCAPED.with(|e| e.set(true));
+}
+
+/// Close the region. `Some(live)`: the addresses of the arrays it made that are still
+/// allocated. `None`: a value escaped (`region_escape`), nothing may be freed.
+pub fn region_end() -> Option<RegionArrays> {
+    REGION_ON.with(|r| r.set(false));
+    let log = REGION_LOG.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    if REGION_ESCAPED.with(|e| e.replace(false)) {
+        return None;
+    }
+    // Replay in order: an address freed and handed out again is live by its last event.
+    let mut live = RegionArrays::default();
+    live.0.reserve(log.len() / 2);
+    for e in log {
+        if e & 1 == 0 {
+            live.0.insert(e as u64);
+        } else {
+            live.0.remove(&(e as u64 & !1));
+        }
+    }
+    Some(live)
+}
+
+/// The arrays a closed region left behind (see `region_end`).
+#[derive(Default)]
+pub struct RegionArrays(std::collections::HashSet<u64, std::hash::BuildHasherDefault<IdHasher>>);
+
+impl RegionArrays {
+    /// Take `b` out of the set: it stays alive. True when it was in it.
+    pub fn keep(&mut self, b: B) -> bool {
+        is_host_arr(b) && self.0.remove(&(b.0 & PTR_MASK))
+    }
+
+    /// Free every array still in the set, whatever its count: the counts left are ones that
+    /// were leaked (`Slot::leak`, `pin`) into places that no longer exist. Counts those
+    /// arrays hold on arrays outside the set stay leaked.
+    ///
+    /// # Safety
+    /// No handle and no `Arc` of an array in the set may be used afterwards.
+    pub unsafe fn free(self) {
+        for addr in self.0 {
+            let ptr = std::ptr::with_exposed_provenance::<BqnArr>(addr as usize);
+            // SAFETY: the log says the array is allocated: it saw the birth (`tag_host`, so the
+            // address is an `Arc::into_raw` one) and `BqnArr::drop` reports every death. The
+            // caller gives up all counts, so releasing all but one, then adopting the last, is
+            // ours to do. `Arc` is ManuallyDrop: the `Val` below holds that last count.
+            let mut arc = unsafe {
+                let arc = std::mem::ManuallyDrop::new(Arc::from_raw(ptr));
+                for _ in 1..Arc::strong_count(&arc) {
+                    Arc::decrement_strong_count(ptr);
+                }
+                arc
+            };
+            // Elements in the set are freed by this loop, others keep the count: no release.
+            if let Some(a) = Arc::get_mut(&mut arc) {
+                a.owns = false;
+            }
+            drop(Val(tagu64(addr, ARR_TAG)));
+        }
+    }
+}
+
 /// True for a host array handle (not device-tagged).
 #[inline]
 pub fn is_host_handle(b: B) -> bool {
@@ -225,6 +342,7 @@ fn tag_host(arr: BqnArr, flags: u64) -> B {
         addr & !PTR_MASK == 0,
         "array allocation {addr:#x} is not 8-byte aligned or does not fit in 48 bits"
     );
+    region_log(addr as usize);
     let b = tagu64(addr | flags, ARR_TAG);
     BIRTHS.with(|v| {
         if let Some(v) = v.borrow_mut().as_mut() {
@@ -386,6 +504,7 @@ impl Drop for Val {
                         panic!("double free of array handle {:#x}", host_ptr(self.0) as usize);
                     }
                     LIVE_ARRAYS.fetch_sub(1, Ordering::Relaxed);
+                    region_death(host_ptr(self.0));
                     // The parked array never runs `BqnArr::drop`: release its element counts now.
                     let mut arc = arc;
                     if let Some(a) = Arc::get_mut(&mut arc) {
@@ -407,6 +526,7 @@ impl Drop for Val {
             }
             if let Some(arr) = Arc::into_inner(arc) {
                 LIVE_ARRAYS.fetch_sub(1, Ordering::Relaxed);
+                region_death(host_ptr(self.0)); // `arr` moved: its own drop reports a stack address
                 drop(arr);
             }
         }
@@ -511,6 +631,7 @@ std::thread_local! {
 
 /// Register a pending device value. Payload bit 1 marks it device-tagged.
 pub fn tag_device(v: Arc<dyn DeviceValue>) -> B {
+    region_escape(); // the device tables outlive any region
     let id = ARR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     PENDING.with(|p| p.borrow_mut().insert(id, v));
     tagu64((id << 3) | 2, ARR_TAG)
@@ -547,6 +668,7 @@ pub fn register_resident_download(f: fn(&BqnArr) -> BqnArr) {
 
 /// Register a resident array (`arr.data` is `ArrData::Gpu`).
 pub fn tag_resident(arr: BqnArr) -> B {
+    region_escape(); // the device tables outlive any region
     debug_assert!(matches!(arr.data, crate::array::ArrData::Gpu(_)));
     let id = ARR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     RESIDENT.with(|r| r.borrow_mut().insert(id, Arc::new(arr)));

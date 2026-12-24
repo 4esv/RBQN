@@ -539,6 +539,7 @@ fn target_addr(op: &str, p: &PtrObj, off: i64, len: usize) -> usize {
 
 /// Pointer-object methods: 0 Read, 1 Write, 2 Add, 3 Sub, 4 Cast, 5 Field.
 pub fn ptr_call(id: usize, op: u8, w: Option<B>, x: B) -> B {
+    rbqn_core::arrstore::region_escape(); // C code may keep a pointer
     let p = lock(&PTR_OBJS)[id].clone();
     let typed = |name: &str| -> Conv {
         p.elem.clone().unwrap_or_else(|| throw(format!("•FFI: {} on an untyped pointer", name)))
@@ -776,6 +777,7 @@ fn split_args(v: B, n: usize, whole: bool) -> Vec<B> {
 
 /// Call an FFI function: `x` supplies the unmarked arguments, `w` those marked 𝕨.
 pub fn ffi_call(spec_id: usize, w: Option<B>, x: B) -> B {
+    rbqn_core::arrstore::region_escape(); // C code may keep a pointer
     let spec = Arc::clone(&lock(&FFI_SPECS)[spec_id]);
     let nw = spec.args.iter().filter(|a| a.from_w).count();
     let nx = spec.args.len() - nw;

@@ -168,17 +168,62 @@ pub struct Derived {
 
 static DERIVED_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Derived objects allocated so far on any thread (ids are never reused).
+/// Derived-object ids handed out so far on any thread. An object that takes over a freed
+/// id (`free_derived`) does not count: this is the most that were ever alive.
 pub fn derived_allocated() -> u64 {
     DERIVED_COUNTER.load(std::sync::atomic::Ordering::Relaxed) - 1
 }
 
+/// The derived-object id behind a function or modifier handle.
+#[inline]
+pub(crate) fn derived_id(b: B) -> u64 {
+    (b.0 & 0xFFFFFFFFFFFF) >> 3
+}
+
 fn next_derived_id() -> u64 {
-    DERIVED_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    FREE_IDS.with(|f| f.borrow_mut().pop())
+        .unwrap_or_else(|| DERIVED_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Free derived objects that nothing can name any more (`crate::region`). Their ids are
+/// handed out again, except under the quarantine, where a stale handle then finds nothing
+/// and `get_derived` reports it.
+pub(crate) fn free_derived(ids: &[u64]) {
+    // NOTE: the objects are dropped outside the borrow; dropping one may drop scopes.
+    let gone: Vec<_> = DERIVED_STORE.with(|s| {
+        let mut s = s.borrow_mut();
+        ids.iter().map(|&i| s[i as usize].take()).collect()
+    });
+    // Stale hash-cons entries would only be misses; removing them bounds the table.
+    STRUCT_DERIVED.with(|t| {
+        let mut t = t.borrow_mut();
+        for (d, &i) in gone.iter().zip(ids) {
+            if let Some(d) = d
+                && let Some(tag) = structural_tag(&d.kind)
+                && let std::collections::hash_map::Entry::Occupied(e) = t.entry(structural_key(tag, d.f, d.g, d.h))
+                && *e.get() == i
+            {
+                e.remove();
+            }
+        }
+    });
+    drop(gone);
+    SCALAR_OP.with(|t| {
+        let mut t = t.borrow_mut();
+        for &i in ids {
+            if let Some(op) = t.get_mut(i as usize) {
+                *op = 0xFF; // the next object with this id is not classified yet
+            }
+        }
+    });
+    if !rbqn_core::arrstore::quarantine_enabled() {
+        FREE_IDS.with(|f| f.borrow_mut().extend_from_slice(ids));
+    }
 }
 
 pub fn store_derived(d: Derived) -> u64 {
     let id = next_derived_id();
+    crate::region::derived_born(id);
     let d = std::rc::Rc::new(d);
     DERIVED_STORE.with(|s| {
         let mut v = s.borrow_mut();
@@ -197,8 +242,16 @@ pub fn try_get_derived(id: u64) -> Option<std::rc::Rc<Derived>> {
 }
 
 pub fn get_derived(id: u64) -> std::rc::Rc<Derived> {
-    try_get_derived(id)
-        .unwrap_or_else(|| rbqn_core::error::throw("Invalid derived object reference"))
+    try_get_derived(id).unwrap_or_else(|| missing_derived())
+}
+
+#[cold]
+#[inline(never)]
+fn missing_derived() -> ! {
+    if rbqn_core::arrstore::quarantine_enabled() {
+        eprintln!("use after free of derived object");
+    }
+    rbqn_core::error::throw("Invalid derived object reference")
 }
 
 use std::collections::HashMap;
@@ -210,10 +263,12 @@ use std::sync::Mutex;
 // panic, so catch_unwind (⎊) can never observe a live borrow.
 // ManuallyDrop: values are never freed today, so skip a teardown walk at exit.
 std::thread_local! {
-    // NOTE: indexed by the sequential id from next_derived_id (never freed, never reused);
-    // slots this thread did not allocate stay None.
+    // NOTE: indexed by the id from next_derived_id; slots this thread did not allocate, or
+    // freed (`free_derived`), are None.
     static DERIVED_STORE: std::mem::ManuallyDrop<std::cell::RefCell<Vec<Option<std::rc::Rc<Derived>>>>> =
         const { std::mem::ManuallyDrop::new(std::cell::RefCell::new(Vec::new())) };
+    /// Ids this thread freed and may hand out again.
+    static FREE_IDS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 // Global inverse lookup functions, set by setInv callback during bootstrap.
@@ -240,6 +295,7 @@ pub fn register_rt1_init(f: fn()) {
 pub fn ensure_rt1() {
     if !RT1_STARTED.with(|s| s.replace(true))
         && let Some(f) = RT1_INIT.get() {
+            rbqn_core::arrstore::region_escape(); // runtime1's functions are kept for good
             f();
         }
 }
@@ -406,6 +462,14 @@ pub fn inv_swap(func: B) -> B {
     c1(swap_fn, func)
 }
 
+/// System functions that keep no argument and no result anywhere (`crate::region`):
+/// `•Type` `•Decompose` `•Glyph` `•PrimInd` `•Fill`, the two group helpers, the native
+/// inverses (201 to 207, such as `/⁼`) and the name resolver (100), whose cached
+/// namespaces go through `store_ns`.
+fn sys_fn_is_pure(idx: u32) -> bool {
+    matches!(idx, 0 | 1 | 4 | 5 | 7 | 22 | 23 | 100 | 201..=207)
+}
+
 /// Known inverses for native primitives (regular inverse: F⁼).
 /// Returns the inverse function as a B value, or None if not known.
 /// fruntime layout: 0:+ 1:- 2:× 3:÷ 4:⋆ 5:√ 6:⌊ 7:⌈ 8:| 9:¬
@@ -470,13 +534,13 @@ fn native_inverse_swap(prim_idx: usize) -> Option<B> {
 
 // NOTE: Trains and modifier applications are hash-consed (#174). The VM builds a
 // fresh `F¨`, `F∘G` or `(F G H)` every time such an expression is evaluated, and
-// derived objects are never freed, so the self-hosted compiler alone left ~1200 of
-// them behind per `•BQN`/`Bqn::eval` call. Equal parts give the same object: a
-// Derived is immutable, its id is never reused, and function equality is
-// structural anyway. Only parts whose bits name the same value forever are keys:
-// numbers, characters and function/modifier ids (also never reused). An array or
-// namespace operand is not (a freed array's address can come back), so those
-// derived objects are built fresh as before.
+// outside a compile derived objects are never freed. Equal parts give the same object:
+// a Derived is immutable and function equality is structural anyway. Only parts whose
+// bits name the same value as long as an object holding them lives are keys: numbers,
+// characters and function/modifier ids. The table is weak: a hit is checked against the
+// parts of the live object, and freeing (`free_derived`) never frees a part before the
+// objects built from it, so an entry with a freed or reused id is a miss. An array or
+// namespace operand is not a key, so those derived objects are built fresh.
 std::thread_local! {
     static STRUCT_DERIVED: std::cell::RefCell<rbqn_core::arrstore::IdMap<u64>> =
         std::cell::RefCell::new(rbqn_core::arrstore::IdMap::default());
@@ -491,22 +555,40 @@ fn stable_part(b: B) -> bool {
     b.0 == B::SENTINEL.0 || b.is_f64() || b.is_c32() || b.is_fun() || b.is_md()
 }
 
+fn structural_tag(kind: &DerivedKind) -> Option<u64> {
+    match kind {
+        DerivedKind::Fork => Some(0),
+        DerivedKind::Atop => Some(1),
+        DerivedKind::Md1D => Some(2),
+        DerivedKind::Md2D => Some(3),
+        _ => None,
+    }
+}
+
+/// A hash-consed object whose parts are all functions or modifiers that `stays` accepts.
+pub(crate) fn is_shared_operation(id: u64, stays: impl Fn(u64) -> bool) -> bool {
+    try_get_derived(id).is_some_and(|d| {
+        structural_tag(&d.kind).is_some()
+            && [d.f, d.g, d.h]
+                .iter()
+                .all(|&p| p.0 == B::SENTINEL.0 || ((p.is_fun() || p.is_md()) && stays(derived_id(p))))
+    })
+}
+
+/// One u64 key: mix the four parts (IdMap hashes u64 keys). A hit is checked against the
+/// parts of the object, so a hash collision can never alias two objects.
+fn structural_key(tag: u64, f: B, g: B, h: B) -> u64 {
+    [tag, f.0, g.0, h.0].iter().fold(0x243F_6A88_85A3_08D3u64, |k, &p| {
+        (k ^ p).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)
+    })
+}
+
 fn m_structural(kind: DerivedKind, f: B, g: B, h: B) -> u64 {
-    let tag = match kind {
-        DerivedKind::Fork => 0u64,
-        DerivedKind::Atop => 1,
-        DerivedKind::Md1D => 2,
-        DerivedKind::Md2D => 3,
-        _ => unreachable!("m_structural: {kind:?}"),
-    };
+    let tag = structural_tag(&kind).unwrap_or_else(|| unreachable!("m_structural: {kind:?}"));
     if !(stable_part(f) && stable_part(g) && stable_part(h)) {
         return store_derived(Derived { kind, f, g, h, bl: None, sc: None });
     }
-    // One u64 key: mix the four parts (IdMap hashes u64 keys); the stored entry
-    // keeps the full parts so a hash collision can never alias two objects.
-    let key = [tag, f.0, g.0, h.0].iter().fold(0x243F_6A88_85A3_08D3u64, |k, &p| {
-        (k ^ p).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)
-    });
+    let key = structural_key(tag, f, g, h);
     let parts = (f.0, g.0, h.0);
     if let Some(id) = STRUCT_DERIVED.with(|t| t.borrow().get(&key).copied())
         && let Some(d) = try_get_derived(id)
@@ -1590,6 +1672,9 @@ pub fn prim_to_b(idx: usize) -> B {
 ///   8=setInvReg, 9=setInvSwap, 10=nativeInvReg, 11=nativeInvSwap,
 ///   22=GroupLen, 23=GroupOrd
 fn dispatch_sys_c1(idx: u32, x: B) -> B {
+    if !sys_fn_is_pure(idx) {
+        rbqn_core::arrstore::region_escape();
+    }
     if idx >= RAND_BASE {
         return rand_call(idx - RAND_BASE, None, x);
     }
@@ -2046,6 +2131,9 @@ fn dispatch_sys_c1(idx: u32, x: B) -> B {
 
 /// Dispatch system function c2.
 fn dispatch_sys_c2(idx: u32, w: B, x: B) -> B {
+    if !sys_fn_is_pure(idx) {
+        rbqn_core::arrstore::region_escape();
+    }
     if idx >= RAND_BASE {
         return rand_call(idx - RAND_BASE, Some(w), x);
     }
@@ -3574,89 +3662,31 @@ fn dispatch_sys_bqn_eval_in(src: &str, name: Option<&str>) -> B {
 
 /// Compile `src` with an explicit compiler and runtime array, then run it in a fresh scope.
 fn dispatch_sys_bqn_eval_with(compiler: B, runtime: Vec<B>, src: &str, name: Option<&str>) -> B {
-    let no_vars = crate::vm::tag_arr(rbqn_core::array::BqnArr::empty_harr());
-    let no_depths = crate::vm::tag_arr(rbqn_core::array::BqnArr::new_vec_i32(vec![]));
-    let (block, _, _) = sys_compile(compiler, &runtime, no_vars, no_depths, src, name);
+    let (block, _) = sys_compile(compiler, &runtime, &[], 0.0, src, name);
     let body = block.bodies[0].clone();
     let var_am = body.var_am;
     let root_scope = std::rc::Rc::new(crate::scope::Scope::new(body.clone(), None, var_am, &[]));
     crate::block::eval_fun_block(block, root_scope)
 }
 
-/// Run the BQN compiler on `src`. Returns the root block plus the compiler's
-/// `bodies` and `tokenInfo` (the REPL needs them to track variable names).
+/// Run the BQN compiler on `src`.
 fn sys_compile(
-    compiler: B, runtime: &[B], var_names: B, var_depths: B, src: &str, name: Option<&str>,
-) -> (Arc<Block>, B, B) {
+    compiler: B, runtime: &[B], var_names: &[String], var_depth: f64, src: &str, name: Option<&str>,
+) -> (Arc<Block>, crate::compiler::VarInfo) {
     if compiler.q_n() || compiler.0 == B::SENTINEL.0 {
         rbqn_core::error::throw("•BQN: compiler not available");
     }
-
-    // Build compiler arguments (same as exec_string_inner in main.rs)
-    let rt_arr = crate::vm::tag_arr(rbqn_core::array::BqnArr::from_b_vec(runtime.to_vec()));
-    let sys_fn = m_sys_fn(100);
-    let comp_args = crate::vm::tag_arr(rbqn_core::array::BqnArr::from_b_vec(
-        vec![rt_arr, sys_fn, var_names, var_depths]
-    ));
-
-    // Call compiler: compiler(comp_args, src) → ⟨bc, objs, blocks, bodies, ...⟩
-    let comp_result = crate::vm::compile_call(compiler, comp_args, src, Some(name.unwrap_or("(•BQN)")));
-
-    let comp_arr = match crate::vm::get_arr(comp_result) {
-        Some(a) => a,
-        None => rbqn_core::error::throw("•BQN: compiler did not return an array"),
-    };
-
-    let bc_b = comp_arr.get(0).unwrap_or_else(|_| rbqn_core::error::throw("•BQN: missing bc"));
-    let objs_b = comp_arr.get(1).unwrap_or_else(|_| rbqn_core::error::throw("•BQN: missing objs"));
-    let blocks_b = comp_arr.get(2).unwrap_or_else(|_| rbqn_core::error::throw("•BQN: missing blocks"));
-    let bodies_b = comp_arr.get(3).unwrap_or_else(|_| rbqn_core::error::throw("•BQN: missing bodies"));
-
-    let indices_b = comp_arr.get(4).unwrap_or(B::SENTINEL);
-    let token_info_b = comp_arr.get(5).unwrap_or(B::SENTINEL);
-
-    let bc_arr = match crate::vm::get_arr(bc_b) {
-        Some(a) => a,
-        None => rbqn_core::error::throw("•BQN: bc is not an array"),
-    };
-    let bc: Vec<i32> = bc_arr.i32_iter().unwrap_or_else(|e| rbqn_core::error::throw_bqn(e));
-
-    let objs: Vec<B> = if let Some(objs_arr) = crate::vm::get_arr(objs_b) {
-        (0..objs_arr.ia()).map(|i| objs_arr.get(i).unwrap_or(B::SENTINEL)).collect()
-    } else { vec![] };
-
-    let blocks: Vec<B> = if let Some(blocks_arr) = crate::vm::get_arr(blocks_b) {
-        (0..blocks_arr.ia()).map(|i| blocks_arr.get(i).unwrap_or(B::SENTINEL)).collect()
-    } else { vec![] };
-
-    let bodies: Vec<B> = if let Some(bodies_arr) = crate::vm::get_arr(bodies_b) {
-        (0..bodies_arr.ia()).map(|i| bodies_arr.get(i).unwrap_or(B::SENTINEL)).collect()
-    } else { vec![] };
-
-    let src_b2 = str_to_b(src);
-
-    let block = rbqn_vm_compile_all(
-        &bc, objs, &blocks, &bodies,
-        indices_b, token_info_b, src_b2,
-        name.map_or(B::SENTINEL, str_to_b),
-    );
-    (block, bodies_b, token_info_b)
-}
-
-/// Wrapper to call rbqn_vm::compiler::compile_all from within derive.rs
-/// (avoids needing to import it directly in the module).
-#[allow(clippy::too_many_arguments)]
-fn rbqn_vm_compile_all(
-    bc: &[i32],
-    objs: Vec<B>,
-    blocks: &[B],
-    bodies: &[B],
-    indices: B,
-    token_info: B,
-    src: B,
-    fullpath: B,
-) -> Arc<crate::block::Block> {
-    crate::compiler::compile_all(bc, objs, blocks, bodies, indices, token_info, src, fullpath, None, 0)
+    crate::compiler::compile_source(&crate::compiler::Source {
+        compiler,
+        runtime,
+        var_names,
+        var_depth,
+        src,
+        name: Some(name.unwrap_or("(•BQN)")),
+        path: name,
+        ns_result: 0,
+    })
+    .unwrap_or_else(|e| rbqn_core::error::throw_bqn(e))
 }
 
 // =============================================================================
@@ -3767,13 +3797,7 @@ fn rebqn_call(slot: usize, x: B) -> B {
     // Existing variables are passed to the compiler by name; depth -1 (loose) lets
     // them be redefined, depth 0 (strict) makes redefinition an error.
     let depth = if mode == 2 { -1.0 } else { 0.0 };
-    let names_b = if names.is_empty() {
-        crate::vm::tag_arr(rbqn_core::array::BqnArr::empty_harr())
-    } else {
-        crate::vm::b_vec_to_arr(names.iter().map(|n| str_to_b(n)).collect())
-    };
-    let depths_b = crate::vm::tag_arr(rbqn_core::array::BqnArr::new_vec_f64(vec![depth; names.len()]));
-    let (block, bodies_b, token_info_b) = sys_compile(compiler, &runtime, names_b, depths_b, &src, Some("(REPL)"));
+    let (block, vars) = sys_compile(compiler, &runtime, &names, depth, &src, Some("(REPL)"));
 
     let body = block.bodies[0].clone();
     let var_am = body.var_am;
@@ -3785,10 +3809,8 @@ fn rebqn_call(slot: usize, x: B) -> B {
 
     // New variables take their names from the compiler's nameList via body 0's varIDs.
     let prev = names.len();
-    let name_list = repl_name_list(token_info_b);
-    let var_ids = repl_var_ids(bodies_b);
     for i in prev..var_am as usize {
-        let name = match (&name_list, &var_ids) {
+        let name = match (&vars.names, &vars.slots) {
             (Some(nl), Some(ids)) if i < ids.len() && ids[i] < nl.len() => nl[ids[i]].clone(),
             _ => format!("_v{}", i),
         };
@@ -3801,23 +3823,6 @@ fn rebqn_call(slot: usize, x: B) -> B {
         r.var_values = new_values;
     });
     result
-}
-
-/// The compiler's variable name list: tokenInfo[2][0].
-fn repl_name_list(token_info_b: B) -> Option<Vec<String>> {
-    let ti = crate::vm::get_arr(token_info_b)?;
-    let ti2 = crate::vm::get_arr(ti.get(2).ok()?)?;
-    let nl = crate::vm::get_arr(ti2.get(0).ok()?)?;
-    Some((0..nl.ia()).map(|i| nl.get(i).map(b_to_string).unwrap_or_default()).collect())
-}
-
-/// varIDs of body 0: bodies[0][2].
-fn repl_var_ids(bodies_b: B) -> Option<Vec<usize>> {
-    let bodies = crate::vm::get_arr(bodies_b)?;
-    let body0 = crate::vm::get_arr(bodies.get(0).ok()?)?;
-    if body0.ia() < 3 { return None; }
-    let ids = crate::vm::get_arr(body0.get(2).ok()?)?;
-    Some((0..ids.ia()).map(|i| ids.get(i).map(|v| v.o2f() as usize).unwrap_or(0)).collect())
 }
 
 /// •primitives: ⟨glyph, value⟩ for every runtime primitive, in runtime order.

@@ -59,6 +59,7 @@ impl BqnArr {
 
 impl Drop for BqnArr {
     fn drop(&mut self) {
+        crate::arrstore::region_death(self);
         self.release_owned();
     }
 }

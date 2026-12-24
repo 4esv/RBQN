@@ -134,6 +134,11 @@ pub(crate) fn take_assembled(r: B) -> bool {
     r.0 != 0 && ASSEMBLED.with(|a| a.replace(0)) == r.0
 }
 
+/// Drop the record: its address may be freed and handed out again.
+pub(crate) fn forget_assembled() {
+    ASSEMBLED.with(|a| a.set(0));
+}
+
 pub fn native_md1_c1(prim_idx: usize, operand: B, _self_val: B, x: B) -> B {
     match prim_idx {
         MD1_TIMED => timed_c1(operand, x),

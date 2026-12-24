@@ -12,5 +12,6 @@ pub mod modifiers;
 pub mod typed;
 pub mod namespace;
 pub mod compiler;
+pub mod region;
 pub mod vm;
 pub mod ffi;

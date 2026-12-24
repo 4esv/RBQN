@@ -1359,7 +1359,7 @@ impl Clone for Scope {
             }),
             vars: std::cell::RefCell::new(self.vars.borrow_mut().clone()),
             // NOTE: the copy owns nothing; the original's arrays stay with the original.
-            owned: std::cell::RefCell::new(Vec::new()),
+            ..Scope::new(self.body.clone(), None, 0, &[])
         }
     }
 }

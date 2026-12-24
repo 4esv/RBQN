@@ -148,9 +148,6 @@ pub fn init(no_gpu: bool) {
         GPU_DISABLED.store(true, Ordering::Relaxed);
         return;
     }
-    // NOTE: the upload caches are keyed by array handle bits; frees are queued
-    // so `evict_freed` can drop entries for a freed (soon reusable) address (#163).
-    rbqn_core::arrstore::track_frees();
     if gpu_mode() == GpuMode::Force {
         start_init_thread();
     } else {
@@ -816,13 +813,7 @@ impl DeviceValue for GpuArr {
     /// later GPU consumer of the same value does not upload it again.
     fn materialized(&self, bits: u64) {
         if let Some(buf) = self.buf() {
-            UPLOAD_CACHE.with(|c| {
-                let mut c = c.borrow_mut();
-                if c.len() >= UPLOAD_CACHE_LEN {
-                    c.remove(0);
-                }
-                c.push((bits, buf, self.bound.get()));
-            });
+            UPLOAD_CACHE.with(|c| cache_push(c, (bits, buf, self.bound.get())));
         }
     }
 }
@@ -832,6 +823,20 @@ impl DeviceValue for GpuArr {
 const UPLOAD_CACHE_LEN: usize = 4;
 std::thread_local! {
     static UPLOAD_CACHE: RefCell<Vec<(u64, Arc<GpuBuffer>, f64)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Add an entry to one of the caches keyed by array handle bits, dropping the oldest when
+/// full. From the first entry on, frees are queued so that `evict_freed` can drop the
+/// entries of a freed (soon reusable) address (#163); before it the queue would only grow,
+/// one address per freed array (#174). The caches outlive any region (`rbqn_vm::region`).
+fn cache_push<T>(c: &RefCell<Vec<T>>, entry: T) {
+    rbqn_core::arrstore::track_frees();
+    rbqn_core::arrstore::region_escape();
+    let mut c = c.borrow_mut();
+    if c.len() >= UPLOAD_CACHE_LEN {
+        c.remove(0);
+    }
+    c.push(entry);
 }
 
 /// Drop cache entries whose array was freed, before any lookup can alias them.
@@ -885,13 +890,7 @@ fn upload_operand(gpu: &GpuRuntime, b: B, host: Option<&BqnArr>) -> Option<(Arc<
     }
     let (buf, bound) = arr_to_gpu_i32_bound(gpu, arr)?;
     let buf = Arc::new(buf);
-    UPLOAD_CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.len() >= UPLOAD_CACHE_LEN {
-            c.remove(0);
-        }
-        c.push((b.0, buf.clone(), bound));
-    });
+    UPLOAD_CACHE.with(|c| cache_push(c, (b.0, buf.clone(), bound)));
     Some((buf, bound))
 }
 
@@ -917,13 +916,7 @@ fn upload_cached(gpu: &GpuRuntime, key: u64, arr: &BqnArr, bound: f64) -> Arc<Gp
     let (buf, _) = arr_to_gpu_i32_bound(gpu, arr).expect("host leaf is integer-safe");
     let buf = Arc::new(buf);
     if key != 0 {
-        UPLOAD_CACHE.with(|c| {
-            let mut c = c.borrow_mut();
-            if c.len() >= UPLOAD_CACHE_LEN {
-                c.remove(0);
-            }
-            c.push((key, buf.clone(), bound));
-        });
+        UPLOAD_CACHE.with(|c| cache_push(c, (key, buf.clone(), bound)));
     }
     buf
 }
@@ -947,13 +940,7 @@ fn host_leaf(b: B, arr: &Arc<BqnArr>) -> Option<(Rc<Expr>, f64)> {
     };
     let arc = arr.clone();
     let e = Rc::new(Expr::Host(Rc::new(HostLeaf { arr: arc, key: b.0, bound })));
-    HOST_LEAVES.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.len() >= UPLOAD_CACHE_LEN {
-            c.remove(0);
-        }
-        c.push((b.0, e.clone(), bound));
-    });
+    HOST_LEAVES.with(|c| cache_push(c, (b.0, e.clone(), bound)));
     Some((e, bound))
 }
 
