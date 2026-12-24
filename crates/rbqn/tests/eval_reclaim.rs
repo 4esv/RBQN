@@ -55,7 +55,7 @@ fn eval_frees_what_the_compiler_built() {
     read_later("(\"ab\"⊸∾) \"cd\"", "\"abcd\"");
     read_later("⌽⌾(1⊸↓) \"abcd\"", "\"adcb\"");
     read_later("+`⁼ 1‿3‿6", "⟨ 1 2 3 ⟩");
-    read_later("{⇐ a ← \"field\"}.a", "\"field\"");
+    read_later("{a ⇐ \"field\"}.a", "\"field\"");
 
     // Functions outlive the program that made them.
     let f = b.eval("s ← \"kept\" ⋄ {s ∾ 𝕩}").unwrap();
@@ -74,11 +74,11 @@ fn eval_frees_what_the_compiler_built() {
     // The compiler inside a program, inside a program.
     assert_eq!(fmt(&b, "•BQN \"•BQN \"\"1 + 2\"\"\""), "3");
     assert_eq!(fmt(&b, "•BQN¨ ⟨\"\"\"ab\"\"\", \"⟨1, \"\"c\"\"⟩\"⟩"), "⟨ \"ab\" ⟨ 1 \"c\" ⟩ ⟩");
-    assert_eq!(fmt(&b, "F ← •BQN \"{𝕩 ∾ \"\"z\"\"}\" ⋄ F \"y\""), "\"yz\"");
+    assert_eq!(fmt(&b, "f ← •BQN \"{𝕩 ∾ \"\"z\"\"}\" ⋄ F \"y\""), "\"yz\"");
     assert_eq!(fmt(&b, "•BQN⎊{𝕊: 0} \"1 +\""), "0");
     assert_eq!(fmt(&b, "{𝕊: •BQN⎊{𝕊: •CurrentError @} \"(\"}¨ ↕3 ⋄ 0"), "0");
     // A persistent •ReBQN scope: names and values carry over from line to line.
-    assert_eq!(fmt(&b, "R ← •ReBQN {repl ⇐ \"loose\"} ⋄ R \"a ← \"\"hey\"\"\" ⋄ R \"b ← a ∾ a\" ⋄ R \"a ↩ 0\" ⋄ R \"b\""), "\"heyhey\"");
+    assert_eq!(fmt(&b, "r ← •ReBQN {repl ⇐ \"loose\"} ⋄ R \"a ← \"\"hey\"\"\" ⋄ R \"b ← a ∾ a\" ⋄ R \"a ↩ 0\" ⋄ R \"b\""), "\"heyhey\"");
     // A compiler generated for other primitives.
-    assert_eq!(fmt(&b, "R ← •ReBQN {primitives ⇐ ⟨'+'‿×, '¨'‿¨⟩} ⋄ R \"3 +¨ 4‿5\""), "⟨ 12 15 ⟩");
+    assert_eq!(fmt(&b, "r ← •ReBQN {primitives ⇐ ⟨'+'‿×, '¨'‿¨⟩} ⋄ R \"3 +¨ 4‿5\""), "⟨ 12 15 ⟩");
 }
