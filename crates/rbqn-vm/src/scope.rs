@@ -136,14 +136,17 @@ pub struct Tls {
     /// `Frame::enter`/`Frame::drop`, which never re-enter while holding it.
     pub frames: std::cell::UnsafeCell<Vec<(Vec<crate::vm::Slot>, Vec<ScRef>)>>,
     /// Serial of the open region (`crate::region`), 0 when none is open, and the last used one.
-    region: std::cell::Cell<u64>,
-    last_region: std::cell::Cell<u64>,
+    region: std::cell::Cell<u32>,
+    last_region: std::cell::Cell<u32>,
 }
 
 /// Open a region (scopes made from now on carry its serial) or close it.
+/// Serials only grow; when they run out, every later region reports an escape.
 pub(crate) fn set_region_open(open: bool) {
     TLS.with(|t| {
-        if open {
+        if open && t.last_region.get() == u32::MAX {
+            rbqn_core::arrstore::region_escape();
+        } else if open {
             t.last_region.set(t.last_region.get() + 1);
         }
         t.region.set(if open { t.last_region.get() } else { 0 });
@@ -152,7 +155,7 @@ pub(crate) fn set_region_open(open: bool) {
 
 /// Serial of the open region, 0 when none is open.
 #[inline(always)]
-fn open_region() -> u64 {
+fn open_region() -> u32 {
     TLS.with(|t| t.region.get())
 }
 
@@ -182,7 +185,7 @@ pub struct Scope {
     /// no closure, namespace or running block can still reach.
     pub owned: std::cell::RefCell<Vec<B>>,
     /// Region this scope was made in (`crate::region`), 0 for none. See `barrier`.
-    pub(crate) region: u64,
+    pub(crate) region: u32,
 }
 
 impl Scope {

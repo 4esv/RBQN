@@ -86,8 +86,8 @@ pub(crate) unsafe fn run<T, E>(
 /// Walk from `roots`, take every array reached out of `arrays`, and return the derived
 /// objects of the region that were not reached. `None` when a closure is reached: its
 /// scope may hold anything, so the whole region stays.
-fn unreached(mut todo: Vec<B>, arrays: &mut RegionArrays, derived: Vec<u64>) -> Option<Vec<u64>> {
-    let mut dead: std::collections::HashSet<u64> = derived.into_iter().collect();
+fn unreached(mut todo: Vec<B>, arrays: &mut RegionArrays, mut derived: Vec<u64>) -> Option<Vec<u64>> {
+    let mut dead: rbqn_core::IdMap<()> = derived.iter().map(|&id| (id, ())).collect();
     while let Some(b) = todo.pop() {
         if b.is_arr() {
             if arrays.keep(b)
@@ -99,7 +99,7 @@ fn unreached(mut todo: Vec<B>, arrays: &mut RegionArrays, derived: Vec<u64>) -> 
                 }
             }
         } else if (b.is_fun() || b.is_md())
-            && dead.remove(&derive::derived_id(b))
+            && dead.remove(&derive::derived_id(b)).is_some()
             && let Some(d) = derive::try_get_derived(derive::derived_id(b))
         {
             if d.sc.is_some() || d.bl.is_some() {
@@ -108,7 +108,16 @@ fn unreached(mut todo: Vec<B>, arrays: &mut RegionArrays, derived: Vec<u64>) -> 
             todo.extend([d.f, d.g, d.h]);
         }
     }
-    Some(dead.into_iter().collect())
+    // Trains and modifier applications built only from functions that stay are kept too:
+    // they hold no data, the compiler's code has finitely many of them, and the hash-cons
+    // table hands them to the next compile. Parts are born first, so one pass finds all.
+    derived.retain(|id| {
+        if derive::is_shared_operation(*id, |part| !dead.contains_key(&part)) {
+            dead.remove(id);
+        }
+        dead.contains_key(id)
+    });
+    Some(derived)
 }
 
 #[cfg(test)]

@@ -252,6 +252,7 @@ pub fn region_end() -> Option<RegionArrays> {
     }
     // Replay in order: an address freed and handed out again is live by its last event.
     let mut live = RegionArrays::default();
+    live.0.reserve(log.len() / 2);
     for e in log {
         if e & 1 == 0 {
             live.0.insert(e as u64);

@@ -242,13 +242,14 @@ pub fn try_get_derived(id: u64) -> Option<std::rc::Rc<Derived>> {
 }
 
 pub fn get_derived(id: u64) -> std::rc::Rc<Derived> {
-    try_get_derived(id).unwrap_or_else(|| missing_derived(id))
+    try_get_derived(id).unwrap_or_else(|| missing_derived())
 }
 
 #[cold]
-fn missing_derived(id: u64) -> ! {
+#[inline(never)]
+fn missing_derived() -> ! {
     if rbqn_core::arrstore::quarantine_enabled() {
-        eprintln!("use after free of derived object {id}");
+        eprintln!("use after free of derived object");
     }
     rbqn_core::error::throw("Invalid derived object reference")
 }
@@ -562,6 +563,16 @@ fn structural_tag(kind: &DerivedKind) -> Option<u64> {
         DerivedKind::Md2D => Some(3),
         _ => None,
     }
+}
+
+/// A hash-consed object whose parts are all functions or modifiers that `stays` accepts.
+pub(crate) fn is_shared_operation(id: u64, stays: impl Fn(u64) -> bool) -> bool {
+    try_get_derived(id).is_some_and(|d| {
+        structural_tag(&d.kind).is_some()
+            && [d.f, d.g, d.h]
+                .iter()
+                .all(|&p| p.0 == B::SENTINEL.0 || ((p.is_fun() || p.is_md()) && stays(derived_id(p))))
+    })
 }
 
 /// One u64 key: mix the four parts (IdMap hashes u64 keys). A hit is checked against the
