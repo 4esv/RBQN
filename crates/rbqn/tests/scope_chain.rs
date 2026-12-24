@@ -11,7 +11,7 @@ fn deep_blocks_read_write_and_retry_every_depth() {
     for n in &names {
         src += &format!("{{{n}←𝕩 ⋄ ");
     }
-    src += "r←{𝕊 99: 0; 𝕊 y: c⇐{𝕊 ·: y} ⋄ 0>C 0 ? 0; 𝕊 y: a↩100 ⋄ y+a+b+c+d+e+f+g+h+i+j+k+l} 1 ⋄ r+a";
+    src += "r←{𝕊 99: 0; 𝕊 y: Cap←{𝕊 ·: y} ⋄ 0>Cap 0 ? 0; 𝕊 y: a↩100 ⋄ y+a+b+c+d+e+f+g+h+i+j+k+l} 1 ⋄ r+a";
     for i in (1..=names.len()).rev() {
         src += &format!("}} {i}");
     }
