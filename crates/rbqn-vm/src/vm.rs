@@ -38,15 +38,22 @@ pub fn exec_block_slot(bl: &Block, body: &Arc<Body>, psc: std::rc::Rc<Scope>, ar
 }
 
 /// Fill `pscs` with the scope chain starting at `sc`, up to `max_psc` entries.
-fn build_pscs(pscs: &mut Vec<ScRef>, sc: &std::rc::Rc<Scope>, max_psc: u16) {
+///
+/// # Safety
+/// The caller keeps the `Rc` behind `sc` alive, and takes no `&mut` to a scope of the
+/// chain, for as long as it reads the entries of `pscs` (each scope keeps its parent
+/// alive). Clearing or refilling `pscs` ends that.
+unsafe fn build_pscs(pscs: &mut Vec<ScRef>, sc: &std::rc::Rc<Scope>, max_psc: u16) {
     pscs.clear();
     if max_psc > 0 {
         let mut cur: &Scope = sc;
-        pscs.push(ScRef::new(sc));
+        // SAFETY: the caller's promise covers `sc`.
+        pscs.push(unsafe { ScRef::new(sc) });
         for _ in 1..max_psc {
             match &cur.psc {
                 Some(p) => {
-                    pscs.push(ScRef::new(p));
+                    // SAFETY: `p` is an ancestor of `sc`, which holds an Rc to it.
+                    pscs.push(unsafe { ScRef::new(p) });
                     cur = p;
                 }
                 None => break,
@@ -600,8 +607,11 @@ fn pick_idx(current_sc: &std::rc::Rc<Scope>, mono_idx: usize, dy_idx: usize) -> 
 }
 
 /// Header/predicate retry: switch to body `next_idx`, return its bytecode offset.
+///
+/// # Safety
+/// As for `build_pscs`, with the scope this leaves in `current_sc`.
 #[inline(never)]
-fn retry_to(
+unsafe fn retry_to(
     bl: &Block,
     next_idx: usize,
     no_match: &str,
@@ -617,7 +627,8 @@ fn retry_to(
     // where 𝕣 (var[0]) and 𝔽 (operand) must be available in the next body.
     let arg_count = crate::block::arg_count(bl.ty, bl.imm) as usize;
     retry_scope(current_sc, pscs, &next_body, arg_count);
-    build_pscs(pscs, current_sc, next_body.max_psc);
+    // SAFETY: the caller keeps `current_sc`; the old entries are gone.
+    unsafe { build_pscs(pscs, current_sc, next_body.max_psc) };
     stack.clear();
     next_body.bc_offset
 }
@@ -708,7 +719,10 @@ fn run_bc(t: &Tls, frame: &mut Frame, body: &Body, sc: std::rc::Rc<Scope>, bl: &
     let bc: &[i32] = &bl.bc;
     let mut pc = body.bc_offset;
     let mut current_sc = sc;
-    build_pscs(pscs, &current_sc, body.max_psc);
+    // SAFETY: `current_sc` is this function's own Rc. It is replaced only by `retry_to`,
+    // which refills `pscs`, and given up only on return, after the last read of `pscs`;
+    // the next `run_bc` on this frame refills it before reading.
+    unsafe { build_pscs(pscs, &current_sc, body.max_psc) };
 
     // NOTE: `pop!` hands out the slot; `popb!` leaks it into a plain `B` (what every
     // instruction that stores or keeps the value does: #160 point 4). Only the call
@@ -717,6 +731,13 @@ fn run_bc(t: &Tls, frame: &mut Frame, body: &Body, sc: std::rc::Rc<Scope>, bl: &
         () => {
             stack.pop().unwrap_or_else(|| pop_underflow())
         };
+    }
+    macro_rules! retry {
+        ($idx:expr, $no_match:literal) => {{
+            // SAFETY: `current_sc` stays this function's own Rc, see `build_pscs` above.
+            pc = unsafe { retry_to(bl, $idx, $no_match, &mut current_sc, pscs, stack) };
+            continue;
+        }};
     }
     macro_rules! popb {
         () => {
@@ -1108,8 +1129,7 @@ fn run_bc(t: &Tls, frame: &mut Frame, body: &Body, sc: std::rc::Rc<Scope>, bl: &
                 let x = popb!();
                 let next_body_idx = read_u64!() as usize;
                 if !v_seth(pscs, s, x) {
-                    pc = retry_to(bl, next_body_idx, "No matching header", &mut current_sc, pscs, stack);
-                    continue;
+                    retry!(next_body_idx, "No matching header");
                 }
             }
             Some(Op::SETH2) => {
@@ -1119,8 +1139,7 @@ fn run_bc(t: &Tls, frame: &mut Frame, body: &Body, sc: std::rc::Rc<Scope>, bl: &
                 let dy_idx = read_u64!() as usize;
                 if !v_seth(pscs, s, x) {
                     let next_idx = pick_idx(&current_sc, mono_idx, dy_idx);
-                    pc = retry_to(bl, next_idx, "No matching header", &mut current_sc, pscs, stack);
-                    continue;
+                    retry!(next_idx, "No matching header");
                 }
             }
 
@@ -1135,8 +1154,7 @@ fn run_bc(t: &Tls, frame: &mut Frame, body: &Body, sc: std::rc::Rc<Scope>, bl: &
                     }
                 }
                 if !x.o2b() {
-                    pc = retry_to(bl, next_body_idx, "No matching predicate", &mut current_sc, pscs, stack);
-                    continue;
+                    retry!(next_body_idx, "No matching predicate");
                 }
             }
             Some(Op::PRED2) => {
@@ -1151,8 +1169,7 @@ fn run_bc(t: &Tls, frame: &mut Frame, body: &Body, sc: std::rc::Rc<Scope>, bl: &
                 }
                 if !x.o2b() {
                     let next_idx = pick_idx(&current_sc, mono_idx, dy_idx);
-                    pc = retry_to(bl, next_idx, "No matching predicate", &mut current_sc, pscs, stack);
-                    continue;
+                    retry!(next_idx, "No matching predicate");
                 }
             }
 

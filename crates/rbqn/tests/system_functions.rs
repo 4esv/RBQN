@@ -487,16 +487,34 @@ fn sys_ns_get_has_keys_order() {
     }
 }
 
+/// Time `n` inserts and lookups and `n ÷ 2` deletes by array key, as measured by the program itself,
+/// so process startup is not counted.
+fn hashmap_ops_secs(n: u64) -> f64 {
+    let expr = format!(
+        "t ← •MonoTime@ ⋄ h ← ⟨⟩ •HashMap ⟨⟩ ⋄ s ← {{⟨𝕩,\"k\"⟩ h.Set 𝕩}}¨ ↕{n} ⋄ \
+         a ← +´ {{h.Get ⟨𝕩,\"k\"⟩}}¨ ↕{n} ⋄ d ← {{h.Delete ⟨𝕩,\"k\"⟩}}¨ 2×↕{half} ⋄ \
+         •Show ⟨a, h.Count @, h.Has ⟨2,\"k\"⟩, h.Has ⟨3,\"k\"⟩⟩ ⋄ (•MonoTime@) - t",
+        half = n / 2
+    );
+    let (out, err, code) = run_print(&expr);
+    assert_eq!(code, 0, "{err}");
+    let (result, secs) = out.split_once('\n').expect("a result line and a time line");
+    assert_eq!(result, format!("⟨ {} {} 0 1 ⟩", n * (n - 1) / 2, n / 2));
+    secs.parse().expect("seconds")
+}
+
 #[test]
 fn test_hashmap_scale() {
-    // 1e5 inserts, lookups and 5e4 deletes by array key must stay linear.
-    let expr = "h ← ⟨⟩ •HashMap ⟨⟩ ⋄ s ← {⟨𝕩,\"k\"⟩ h.Set 𝕩}¨ ↕100000 ⋄ \
-                a ← +´ {h.Get ⟨𝕩,\"k\"⟩}¨ ↕100000 ⋄ d ← {h.Delete ⟨𝕩,\"k\"⟩}¨ 2×↕50000 ⋄ ⟨a, h.Count @, h.Has ⟨2,\"k\"⟩, h.Has ⟨3,\"k\"⟩⟩";
-    let t = std::time::Instant::now();
-    let out = Command::new(env!("CARGO_BIN_EXE_rbqn")).args(["-p", expr]).output().unwrap();
-    let dt = t.elapsed();
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "⟨ 4999950000 50000 0 1 ⟩");
-    assert!(dt.as_secs_f64() < 1.0, "1e5 hashmap ops took {dt:?}");
+    // Ten times the keys must cost about ten times as long; a quadratic map costs about a hundred.
+    // A ratio of two sizes holds on a loaded machine, where a fixed time budget does not (#192).
+    // The fastest of five interleaved runs drops the ones another process interrupted.
+    let (mut small, mut large) = (f64::INFINITY, f64::INFINITY);
+    for _ in 0..5 {
+        small = small.min(hashmap_ops_secs(10_000));
+        large = large.min(hashmap_ops_secs(100_000));
+    }
+    let ratio = large / small;
+    assert!(ratio < 35.0, "1e4 keys took {small:.3} s, 1e5 took {large:.3} s: {ratio:.1} times");
 }
 
 #[test]

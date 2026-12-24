@@ -3122,17 +3122,36 @@ fn file_size_c1(x: B) -> B {
 }
 
 /// •file.Created / Modified / Accessed: Unix time in seconds. As in CBQN,
-/// "Created" is the status-change time (st_ctime), not the birth time.
+/// "Created" is the status-change time (st_ctime), not the birth time; Windows
+/// has no status-change time, so there it is the creation time.
 fn file_time_c1(name: &str, x: B) -> B {
-    use std::os::unix::fs::MetadataExt;
     let p = file_path_arg(name, x);
-    let m = file_stat(&p);
+    B::m_f64(stat_time(name, &file_stat(&p)))
+}
+
+#[cfg(unix)]
+fn stat_time(name: &str, m: &std::fs::Metadata) -> f64 {
+    use std::os::unix::fs::MetadataExt;
     let (s, ns) = match name {
         "Created" => (m.ctime(), m.ctime_nsec()),
         "Modified" => (m.mtime(), m.mtime_nsec()),
         _ => (m.atime(), m.atime_nsec()),
     };
-    B::m_f64(s as f64 + ns as f64 * 1e-9)
+    s as f64 + ns as f64 * 1e-9
+}
+
+#[cfg(not(unix))]
+fn stat_time(name: &str, m: &std::fs::Metadata) -> f64 {
+    let t = match name {
+        "Created" => m.created(),
+        "Modified" => m.modified(),
+        _ => m.accessed(),
+    };
+    match t.map(|t| t.duration_since(std::time::UNIX_EPOCH)) {
+        Ok(Ok(d)) => d.as_secs_f64(),
+        Ok(Err(e)) => -e.duration().as_secs_f64(),
+        Err(e) => rbqn_core::error::throw(format!("{name}: {}", io_msg(&e))),
+    }
 }
 
 /// •file.RealPath: canonical absolute path.

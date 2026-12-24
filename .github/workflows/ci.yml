@@ -147,6 +147,20 @@ jobs:
       - name: Gate script tests
         run: python3 -I bench/stranger/test_gate.py
 
+  # NOTE: nothing else here compiles for Windows, and a break only showed in release.yml (#85).
+  windows-check:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check
+        run: cargo check -p rbqn
+
   miri:
     # NOTE: the unsafe code lives in rbqn-core (stack probe), rbqn-prim (sort kernels)
     # and rbqn-vm (frame/scope pools, ScRef, bytecode decode); Miri checks all three.
