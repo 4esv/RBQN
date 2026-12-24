@@ -267,6 +267,10 @@ fn pervasive_dyad<F: Fn(f64, f64) -> f64 + Copy + Sync>(
                 return pervasive_dyad(w, Some(wa_arr), x, None, scalar_fn, name);
             }
             // NOTE: GPU dispatch happens earlier, in try_gpu_arith (called from derive::c2).
+            if wa_arr.shape == xa_arr.shape
+                && let Some(out) = int_arr_arr(name, wa_arr, xa_arr) {
+                    return Ok(PrimResult::Array(out));
+                }
             // Try fast numeric path first
             if let (Ok(wvals), Ok(xvals)) = (num_view(wa_arr), num_view(xa_arr)) {
                 if wa_arr.shape == xa_arr.shape {
@@ -1098,6 +1102,62 @@ fn map_int<F: Fn(i32) -> i64>(v: &[i32], f: F) -> Option<Vec<i32>> {
         })
         .collect();
     if bad { None } else { Some(out) }
+}
+
+/// `w[i]+x[i]` (or `-`) in i32; None at the first block with an overflow, for the caller to redo in f64.
+// NOTE: serial on purpose. The lazy graph takes integer arrays from 2^16 up, and below that a
+// rayon region costs more than the loop (measured 1.3-2.3x slower at 33000 and 65000 on 4 cores, #110).
+fn add_i32<A: Copy + Into<i32>, C: Copy + Into<i32>>(w: &[A], x: &[C], sub: bool) -> Option<Vec<i32>> {
+    const BLOCK: usize = 1024;
+    let mut buf = [0i32; BLOCK];
+    let mut out = Vec::with_capacity(w.len());
+    for (w, x) in w.chunks(BLOCK).zip(x.chunks(BLOCK)) {
+        // NOTE: the sign bit of `bad` ends up set iff some element wrapped.
+        let mut bad = 0i32;
+        for ((o, &a), &b) in buf.iter_mut().zip(w).zip(x) {
+            let (a, b): (i32, i32) = (a.into(), b.into());
+            let r = if sub { a.wrapping_sub(b) } else { a.wrapping_add(b) };
+            bad |= (a ^ r) & if sub { a ^ b } else { b ^ r };
+            *o = r;
+        }
+        if bad < 0 {
+            return None;
+        }
+        out.extend_from_slice(&buf[..w.len()]);
+    }
+    Some(out)
+}
+
+/// `+ -` on two integer arrays of equal shape without the f64 round trip. None when an
+/// argument is not i8, i16 or i32, or when a result leaves the i32 range.
+fn int_arr_arr(name: &str, wa: &BqnArr, xa: &BqnArr) -> Option<BqnArr> {
+    use array::ArrData::{I8, I16, I32};
+    let sub = match name {
+        "+" => false,
+        "-" => true,
+        _ => return None,
+    };
+    // NOTE: empty arrays can store a dummy element; the f64 path handles them.
+    if wa.ia() == 0 {
+        return None;
+    }
+    macro_rules! with_x {
+        ($w:expr) => {
+            match &xa.data {
+                I32(x) => add_i32($w, x, sub),
+                I16(x) => add_i32($w, x, sub),
+                I8(x) => add_i32($w, x, sub),
+                _ => None,
+            }
+        };
+    }
+    let out = match &wa.data {
+        I32(w) => with_x!(w),
+        I16(w) => with_x!(w),
+        I8(w) => with_x!(w),
+        _ => None,
+    }?;
+    Some(narrow_i32(out, wa.shape.clone()))
 }
 
 #[inline(always)]
