@@ -145,7 +145,7 @@ cargo build --release          # target/release/rbqn
 cargo build --release --no-default-features   # CPU-only, no wgpu
 ```
 
-Rust 1.88 or later (edition 2024). The only dynamic dependencies beyond the C runtime are libffi (`libffi.so.8` on Linux, e.g. `apt install libffi8`; part of the system on macOS) and libgcc_s; `ldd target/release/rbqn` on Linux lists `libffi.so.8 libgcc_s.so.1 libm.so.6 libc.so.6`. The BQN compiler and runtime are embedded as bytecode, so nothing else is needed to run. Building on Linux also links against libffi, so it needs a C linker and the development package (`apt install libffi-dev`). Or install from crates.io: `cargo install rbqn`.
+Rust 1.88 or later (edition 2024). The only dynamic dependencies beyond the C runtime are libffi (`libffi.so.8` on Linux, e.g. `apt install libffi8`; part of the system on macOS) and libgcc_s; `ldd target/release/rbqn` on Linux lists `libffi.so.8 libgcc_s.so.1 libm.so.6 libc.so.6`. The Linux release binary is linked against glibc 2.35 (Ubuntu 22.04) and runs on that or anything newer. The BQN compiler and runtime are embedded as bytecode, so nothing else is needed to run. Building on Linux also links against libffi, so it needs a C linker and the development package (`apt install libffi-dev`). Or install from crates.io: `cargo install rbqn`.
 
 `bench/stranger/install.sh` checks all of this from the outside: it installs in a clean container (`crate`) or takes a release binary (`binary v0.1.0`), compares the dynamic dependencies with the list above, runs the three examples at the top of this page and diffs the output. The release workflow runs it on every `v*` tag against the published crate and binaries, and on a manual run against the checkout.
 

@@ -19,7 +19,9 @@ jobs:
         include:
           - { target: aarch64-apple-darwin, os: macos-latest, experimental: false }
           - { target: x86_64-apple-darwin, os: macos-15-intel, experimental: false }
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest, experimental: false }
+          # NOTE: the oldest runner, not ubuntu-latest: a binary needs at least the glibc it was linked
+          # against, and the one from ubuntu-latest (2.43) does not start on Debian 13 (2.41).
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, experimental: false }
           - { target: x86_64-pc-windows-msvc, os: windows-latest, experimental: false }
     steps:
       - uses: actions/checkout@v4
