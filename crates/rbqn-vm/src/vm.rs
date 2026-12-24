@@ -41,6 +41,18 @@ pub fn exec_block_slot(bl: &Block, body: &Arc<Body>, psc: std::rc::Rc<Scope>, ar
 /// allocate for their chain.
 const INLINE_PSCS: usize = 8;
 
+fn scopes_from(sc: ScRef, max: usize) -> impl Iterator<Item = ScRef> {
+    std::iter::successors(Some(sc), |s| s.psc.as_ref()).take(max)
+}
+
+#[cold]
+#[inline(never)]
+fn deep_scopes(sc: ScRef, max: usize) -> Vec<ScRef> {
+    let mut v = Vec::with_capacity(max);
+    v.extend(scopes_from(sc, max));
+    v
+}
+
 /// The scopes a running body can name, indexed by depth. Borrows from the `Rc` it was
 /// built on, so that scope can't be released, reset or replaced while the chain is used.
 struct Chain<'a> {
@@ -55,15 +67,13 @@ impl<'a> Chain<'a> {
     fn new(sc: ScRef<'a>, max_psc: u16) -> Chain<'a> {
         let max = max_psc as usize;
         let mut c = Chain { inline: [sc; INLINE_PSCS], len: 0, deep: Vec::new() };
-        let scopes = std::iter::successors(Some(sc), |s| s.psc.as_ref()).take(max);
         if max <= INLINE_PSCS {
-            for (slot, s) in c.inline.iter_mut().zip(scopes) {
+            for (slot, s) in c.inline.iter_mut().zip(scopes_from(sc, max)) {
                 *slot = s;
                 c.len += 1;
             }
         } else {
-            c.deep.reserve_exact(max);
-            c.deep.extend(scopes);
+            c.deep = deep_scopes(sc, max);
         }
         c
     }
