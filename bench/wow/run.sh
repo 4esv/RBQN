@@ -1,5 +1,5 @@
 #!/bin/bash
-# Multicore (#104) and GPU (#125, #146) bench. Median wall time of 3 runs per workload on CBQN,
+# Multicore (#104, #110) and GPU (#125, #146) bench; `make wow` builds and runs it. Median wall time of 3 runs per workload on CBQN,
 # rbqn -t 1 and rbqn default threads; prints a Markdown table.
 # Each cell: median in-process op time (median whole-process wall time).
 # Env: CBQN_BIN (default $HOME/Code/forks/CBQN/BQN), RBQN_BIN (default target/release/rbqn), REPS (3).
@@ -7,9 +7,12 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 CBQN_BIN=${CBQN_BIN:-$HOME/Code/forks/CBQN/BQN}
 RBQN_BIN=${RBQN_BIN:-$here/../../target/release/rbqn}
+for b in "$CBQN_BIN" "$RBQN_BIN"; do
+  [ -x "$b" ] || { echo "not an executable: $b (set CBQN_BIN and RBQN_BIN)" >&2; exit 2; }
+done
 export CBQN_BIN RBQN_BIN REPS=${REPS:-3} PROG=$here/multicore.bqn GPROG=$here/gpu.bqn
 echo "uptime (start): $(uptime)"
-echo "load1 before run: $(uptime | sed 's/.*averages: //' | awk '{print $1}' | tr -d ,)"
+echo "load1 before run: $(uptime | sed 's/.*averages*: //' | awk '{print $1}' | tr -d ,)"
 # Interference evidence: max CPU% of any process other than rbqn/BQN/this script's own tools, sampled every 2 s.
 samp=$(mktemp); echo 0 > "$samp"
 ( while :; do
@@ -18,13 +21,15 @@ samp=$(mktemp); echo 0 > "$samp"
     sleep 2
   done ) &
 sampler=$!
+trap 'kill $sampler 2>/dev/null || true' EXIT
 python3 -I - <<'PY'
 import os, statistics, subprocess, time
 cb, rb, reps, prog = os.environ["CBQN_BIN"], os.environ["RBQN_BIN"], int(os.environ["REPS"]), os.environ["PROG"]
 gprog = os.environ["GPROG"]
 threads = subprocess.run([rb, "--version"], capture_output=True, text=True).stdout
 nthreads = [l.split(": ")[1] for l in threads.splitlines() if l.startswith("threads:")][0]
-work = [("`+´` 1e8 i32", "sum"), ("`(a×b)+c` 1e8 f64", "fma"), ("`⌈´` 1e8 f64", "max")]
+work = [("`+´` 1e8 i32", "sum"), ("`(a×b)+c` 1e8 f64", "fma"), ("`⌈´` 1e8 f64", "max"),
+        ("`a+b` 1e8 i32", "add"), ("``+` `` 1e8 i32", "scan")]
 cols = [("CBQN", [cb]), ("rbqn -t 1", [rb, "-t", "1"]), (f"rbqn -t {nthreads}", [rb, "-t", nthreads])]
 def med(cmd, w, env=None, prog=prog):
     """Median in-process compute seconds and median wall seconds over reps runs."""

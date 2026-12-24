@@ -21,13 +21,15 @@ On Debian or Ubuntu, `apt install libffi-dev` first. Or download a binary for ma
 ⟨ 0 1 1 2 3 5 8 13 21 34 ⟩
 ```
 
-Multicore, 1e8 elements, `bench/wow/run.sh` against CBQN (12-core Intel Mac, 2026-11-01, started at load1 1.90, [full output](bench/wow/results/2026-11-01-bench-intel12.md) with the load before and after):
+Multicore, 1e8 elements, `make wow` (`bench/wow/run.sh`) against CBQN (12-core Intel Mac, 2026-11-01, started at load1 1.90, [full output](bench/wow/results/2026-11-01-bench-intel12.md) with the load before and after):
 
+<!-- multicore-table -->
 | workload | CBQN | rbqn -t 1 | rbqn -t 12 | speedup vs -t 1 | result agrees |
 |---|---|---|---|---|---|
 | `+´` 1e8 i32 | 0.024 s (0.24 s) | 0.029 s (0.27 s) | 0.016 s (0.26 s) | 1.87x | yes |
 | `(a×b)+c` 1e8 f64 | 0.613 s (1.86 s) | 1.128 s (2.50 s) | 0.399 s (1.77 s) | 2.83x | yes |
 | `⌈´` 1e8 f64 | 0.042 s (0.40 s) | 0.123 s (0.56 s) | 0.051 s (0.50 s) | 2.41x | yes |
+<!-- /multicore-table -->
 
 Cells: median in-process seconds for the operation alone (median whole-process wall seconds).
 
