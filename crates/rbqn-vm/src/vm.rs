@@ -62,7 +62,8 @@ impl<'a> Chain<'a> {
                 c.len += 1;
             }
         } else {
-            c.deep = scopes.collect();
+            c.deep.reserve_exact(max);
+            c.deep.extend(scopes);
         }
         c
     }
