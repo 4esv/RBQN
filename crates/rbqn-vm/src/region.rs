@@ -8,7 +8,7 @@
 //! makes `finish` free nothing (`arrstore::region_escape`). Those stores are:
 //! - variables of a scope made before the region: `Scope::barrier`, on every write;
 //! - namespaces, and so the cached `•math` and the like: `store_ns`;
-//! - the device tables: `tag_device`, `tag_resident`;
+//! - the device tables, `tag_device` and `tag_resident`, and the upload caches;
 //! - runtime1, built on first use: `ensure_rt1`;
 //! - FFI objects, and system functions other than the pure ones: `sys_fn_is_pure`.
 //!
