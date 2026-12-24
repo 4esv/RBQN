@@ -100,13 +100,22 @@ impl ScRef {
     /// stays alive, and nothing takes `&mut Scope` (`Rc::get_mut`), until the last one.
     ///
     /// Safe code cannot make one, so it cannot read a freed scope (#127):
-    /// ```compile_fail
+    /// ```compile_fail,E0133
     /// # use rbqn_vm::{block::Body, scope::{ScRef, Scope}};
     /// let body = std::sync::Arc::new(Body::new(3, 0, 4, 2));
     /// let rc = std::rc::Rc::new(Scope::new(body, None, 3, &[]));
     /// let r = ScRef::new(&rc);
     /// drop(rc);
     /// let _ = r.var_am; // use after free
+    /// ```
+    /// With `unsafe` it compiles, and the promise is easy to keep here:
+    /// ```
+    /// # use rbqn_vm::{block::Body, scope::{ScRef, Scope}};
+    /// let body = std::sync::Arc::new(Body::new(3, 0, 4, 2));
+    /// let rc = std::rc::Rc::new(Scope::new(body, None, 3, &[]));
+    /// // Sound: `rc` lives longer than `r`.
+    /// let r = unsafe { ScRef::new(&rc) };
+    /// assert_eq!(r.var_am, 3);
     /// ```
     #[inline(always)]
     pub unsafe fn new(rc: &std::rc::Rc<Scope>) -> ScRef { ScRef(std::rc::Rc::as_ptr(rc)) }
