@@ -8,7 +8,7 @@ use rbqn_core::B;
 use rbqn_vm::block::eval_fun_block;
 use rbqn_vm::compiler::compile_all;
 use rbqn_vm::scope::Scope;
-use rbqn_vm::vm::{get_arr, tag_arr};
+use rbqn_vm::vm::get_arr;
 
 use crate::bootstrap;
 use crate::embedded::{BlockEntry, ObjectEntry, OwnedBytecode};
@@ -40,6 +40,8 @@ pub struct CompilerOutput {
     pub objs: Vec<B>,
     pub blocks: Vec<B>,
     pub bodies: Vec<B>,
+    /// The compiler's result: it owns the arrays the fields above name.
+    pub result: rbqn_core::Val,
 }
 
 /// Compile BQN source code and return the raw compiler output without executing.
@@ -89,15 +91,9 @@ fn compile_string_inner_with(
     compiler: B,
     comp_runtime: &[B],
 ) -> rbqn_core::Result<CompilerOutput> {
-    let rt_arr = tag_arr(BqnArr::from_b_vec(comp_runtime.to_vec()));
-    let sys_fn = rbqn_vm::derive::m_sys_fn(100);
-    let var_names = tag_arr(BqnArr::empty_harr());
-    let var_depths = tag_arr(BqnArr::new_vec_i32(vec![]));
-    let comp_args = tag_arr(BqnArr::from_b_vec(vec![rt_arr, sys_fn, var_names, var_depths]));
+    let comp_result = rbqn_vm::vm::compile_call(compiler, comp_runtime, &[], 0.0, code, None);
 
-    let comp_result = rbqn_vm::vm::compile_call(compiler, comp_args, code, None);
-
-    let comp_arr = get_arr(comp_result)
+    let comp_arr = get_arr(comp_result.b())
         .ok_or_else(|| BqnError::Domain("compiler did not return an array".into()))?;
 
     let bc_b = comp_arr.get(0).map_err(|e| BqnError::Domain(e.to_string()))?;
@@ -127,7 +123,8 @@ fn compile_string_inner_with(
         vec![]
     };
 
-    Ok(CompilerOutput { bc, objs, blocks, bodies })
+    drop((comp_arr, bc_arr));
+    Ok(CompilerOutput { bc, objs, blocks, bodies, result: comp_result })
 }
 
 /// Convert a CompilerOutput (raw BQN B values) into an OwnedBytecode (typed entries).
@@ -359,12 +356,9 @@ pub fn exec_string_inner(
     code: &str,
     ns_result: i32,
 ) -> rbqn_core::Result<B> {
-    // Build compiler arguments: ⟨runtime, •BQN_SYS, varNames, varDepths⟩
-    let rt_arr = tag_arr(BqnArr::from_b_vec(rt.runtime.clone()));
-
     // Verify runtime array integrity
-    if std::env::var("RBQN_COMP_TRACE").is_ok()
-        && let Some(rta) = get_arr(rt_arr) {
+    if std::env::var("RBQN_COMP_TRACE").is_ok() {
+            let rta = BqnArr::from_b_vec(rt.runtime.clone());
             eprintln!("[COMP] runtime array: {} elems, data_kind={}", rta.ia(), match &rta.data {
                 rbqn_core::array::ArrData::Boxed(_) => "Boxed",
                 rbqn_core::array::ArrData::F64(_) => "F64",
@@ -382,16 +376,11 @@ pub fn exec_string_inner(
             }
         }
 
-    let sys_fn = rbqn_vm::derive::m_sys_fn(100);
-    let var_names = tag_arr(BqnArr::empty_harr());
-    let var_depths = tag_arr(BqnArr::new_vec_i32(vec![]));
-    let comp_args = tag_arr(BqnArr::from_b_vec(vec![rt_arr, sys_fn, var_names, var_depths]));
-
-    // Call compiler: compiler(args, source) → ⟨bc, objs, blocks, bodies, indices?, tokenInfo?⟩
-    let comp_result = rbqn_vm::vm::compile_call(rt.compiler, comp_args, code, None);
+    // ⟨bc, objs, blocks, bodies, indices?, tokenInfo?⟩
+    let comp_result = rbqn_vm::vm::compile_call(rt.compiler, &rt.runtime, &[], 0.0, code, None);
     rbqn_gpu::stats::reset_run(); // GPU counters report the program, not its compile
 
-    let comp_arr = get_arr(comp_result)
+    let comp_arr = get_arr(comp_result.b())
         .ok_or_else(|| BqnError::Domain("compiler did not return an array".into()))?;
 
     let bc_b = comp_arr.get(0).map_err(|e| BqnError::Domain(e.to_string()))?;
@@ -425,7 +414,8 @@ pub fn exec_string_inner(
     };
 
     let src_chars2: Vec<u32> = code.chars().map(|c| c as u32).collect();
-    let src_b2 = tag_arr(BqnArr::new_vec_c32(src_chars2));
+    // `compile_all` takes a count of its own.
+    let src_b2 = rbqn_core::tag_arr_owned(BqnArr::new_vec_c32(src_chars2));
     let block = compile_all(
         &bc,
         objs,
@@ -433,7 +423,7 @@ pub fn exec_string_inner(
         &bodies,
         indices_b,
         token_info_b,
-        src_b2,
+        src_b2.b(),
         B::SENTINEL,
         None,
         ns_result,

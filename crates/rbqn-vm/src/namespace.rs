@@ -41,7 +41,9 @@ pub fn store_ns(ns: NS) -> B {
     let id = NS_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let ns = std::rc::Rc::new(ns);
     NS_STORE.with(|s| s.borrow_mut().insert(id, ns));
-    tagu64(id << 3, NSP_TAG)
+    let b = tagu64(id << 3, NSP_TAG);
+    crate::region::ns_born(b);
+    b
 }
 
 pub fn get_ns(b: B) -> std::rc::Rc<NS> {

@@ -946,6 +946,7 @@ fn host_leaf(b: B, arr: &Arc<BqnArr>) -> Option<(Rc<Expr>, f64)> {
         None => gpu_host::max_abs(arr)?,
     };
     let arc = arr.clone();
+    rbqn_core::arrstore::region_arc_taken();
     let e = Rc::new(Expr::Host(Rc::new(HostLeaf { arr: arc, key: b.0, bound })));
     HOST_LEAVES.with(|c| {
         let mut c = c.borrow_mut();

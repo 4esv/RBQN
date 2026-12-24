@@ -12,7 +12,7 @@ use rbqn_core::B;
 use rbqn_vm::compiler::compile_all;
 use rbqn_vm::derive::c1;
 use rbqn_vm::scope::Scope;
-use rbqn_vm::vm::{get_arr, tag_arr};
+use rbqn_vm::vm::get_arr;
 
 
 /// Stack for the interpreter thread. Reserved virtual memory: pages are only
@@ -245,18 +245,6 @@ pub(crate) fn exec_repl_line(
     }
 }
 
-/// Build a BQN varNames value (list of strings) from Rust strings.
-fn build_var_names_b(names: &[String]) -> B {
-    if names.is_empty() {
-        return tag_arr(BqnArr::empty_harr());
-    }
-    let name_arrs: Vec<B> = names.iter().map(|name| {
-        let chars: Vec<u32> = name.chars().map(|c| c as u32).collect();
-        tag_arr(BqnArr::new_vec_c32(chars))
-    }).collect();
-    tag_arr(BqnArr::from_b_vec(name_arrs))
-}
-
 /// Extract the nameList from compiler tokenInfo: tokenInfo[2][0].
 fn extract_name_list(token_info_b: B) -> Option<Vec<String>> {
     let ti_arr = get_arr(token_info_b)?;
@@ -309,20 +297,12 @@ fn exec_repl_line_inner(
     code: &str,
     state: &mut ReplState,
 ) -> rbqn_core::Result<B> {
-    // Build compiler arguments with accumulated variable names
-    let rt_arr = tag_arr(BqnArr::from_b_vec(rt.runtime.clone()));
-    let sys_fn = rbqn_vm::derive::m_sys_fn(100);
-    let var_names_b = build_var_names_b(&state.var_names);
+    // Compile with the accumulated variable names: ⟨bc, objs, blocks, bodies, indices, tokenInfo⟩
     // NOTE: CBQN uses depth -1 for REPL variables (loose mode).
     // The BQN compiler recognizes depth -1 as "existing REPL scope" variables.
-    let var_depths: Vec<f64> = vec![-1.0; state.var_names.len()];
-    let var_depths_b = tag_arr(BqnArr::new_vec_f64(var_depths));
-    let comp_args = tag_arr(BqnArr::from_b_vec(vec![rt_arr, sys_fn, var_names_b, var_depths_b]));
+    let comp_result = rbqn_vm::vm::compile_call(rt.compiler, &rt.runtime, &state.var_names, -1.0, code, None);
 
-    // Call compiler: compiler(args, source) -> ⟨bc, objs, blocks, bodies, indices, tokenInfo⟩
-    let comp_result = rbqn_vm::vm::compile_call(rt.compiler, comp_args, code, None);
-
-    let comp_arr = get_arr(comp_result)
+    let comp_arr = get_arr(comp_result.b())
         .ok_or_else(|| BqnError::Domain("compiler did not return an array".into()))?;
 
     let bc_b = comp_arr.get(0).map_err(|e| BqnError::Domain(e.to_string()))?;
@@ -372,7 +352,8 @@ fn exec_repl_line_inner(
     let prev_var_count = state.var_names.len();
 
     let src_chars2: Vec<u32> = code.chars().map(|c| c as u32).collect();
-    let src_b2 = tag_arr(BqnArr::new_vec_c32(src_chars2));
+    // `compile_all` takes a count of its own.
+    let src_b2 = rbqn_core::tag_arr_owned(BqnArr::new_vec_c32(src_chars2));
 
     // Compile without passing a scope — the compiler already knows about
     // existing variables via varNames. All variables (old + new) are assigned
@@ -384,7 +365,7 @@ fn exec_repl_line_inner(
         &bodies,
         indices_b,
         token_info_b,
-        src_b2,
+        src_b2.b(),
         B::SENTINEL,
         None,
         // NOTE: top-level `⇐` shows the value, as in CBQN; reads stay VARO.
