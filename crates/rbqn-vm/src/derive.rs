@@ -196,7 +196,7 @@ pub fn store_derived(d: Derived) -> u64 {
 /// `store_derived` for an object that outlives an open region.
 fn store_unrecorded(d: Derived) -> u64 {
     let d = std::rc::Rc::new(d);
-    let id = DERIVED_STORE.with(|s| {
+    DERIVED_STORE.with(|s| {
         let mut s = s.borrow_mut();
         let id = match s.free.pop() {
             Some(id) => {
