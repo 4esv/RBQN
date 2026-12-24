@@ -437,6 +437,13 @@ struct Births {
     arc_taken: bool,
 }
 
+impl Births {
+    /// With room for a compile (about 1200 arrays), so the table does not grow step by step.
+    fn sized() -> Births {
+        Births { live: IdMap::with_capacity_and_hasher(1700, Default::default()), arc_taken: false }
+    }
+}
+
 std::thread_local! {
     static REGION_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Open regions, innermost last. `None` is a pause: births under it belong to nobody.
@@ -481,7 +488,7 @@ pub struct ArrRegion(std::marker::PhantomData<*const ()>);
 
 impl ArrRegion {
     pub fn open() -> ArrRegion {
-        REGIONS.with(|r| r.borrow_mut().push(Some(Births::default())));
+        REGIONS.with(|r| r.borrow_mut().push(Some(Births::sized())));
         REGION_OPEN.set(true);
         ArrRegion(std::marker::PhantomData)
     }

@@ -236,6 +236,7 @@ pub(crate) fn free_derived(ids: impl Iterator<Item = u64>) {
             }
         }
     });
+    STRUCT_DERIVED.with(|t| t.borrow_mut().short_lived.clear());
     DERIVED_FREED.fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -533,16 +534,22 @@ fn native_inverse_swap(prim_idx: usize) -> Option<B> {
 
 // NOTE: Trains and modifier applications are hash-consed (#174). The VM builds a
 // fresh `F¨`, `F∘G` or `(F G H)` every time such an expression is evaluated, and
-// derived objects are never freed, so the self-hosted compiler alone left ~1200 of
-// them behind per `•BQN`/`Bqn::eval` call. Equal parts give the same object: a
-// Derived is immutable, its id is never reused, and function equality is
-// structural anyway. Only parts whose bits name the same value forever are keys:
-// numbers, characters and function/modifier ids (also never reused). An array or
+// a program's derived objects are never freed. Equal parts give the same object: a
+// Derived is immutable, and function equality is structural anyway. Only parts whose
+// bits name the same value as long as the object lives are keys: numbers, characters
+// and function/modifier ids (a freed id is reused, but only once every object made of
+// it is freed too: `region.rs`). An array or
 // namespace operand is not (a freed array's address can come back), so those
 // derived objects are built fresh as before.
 std::thread_local! {
-    static STRUCT_DERIVED: std::cell::RefCell<rbqn_core::arrstore::IdMap<u64>> =
-        std::cell::RefCell::new(rbqn_core::arrstore::IdMap::default());
+    static STRUCT_DERIVED: std::cell::RefCell<StructTables> = std::cell::RefCell::new(StructTables::default());
+}
+
+#[derive(Default)]
+struct StructTables {
+    kept: rbqn_core::arrstore::IdMap<u64>,
+    /// Objects of the open compile region, which `free_derived` empties.
+    short_lived: rbqn_core::arrstore::IdMap<u64>,
 }
 
 /// Entries kept before the hash-cons table starts over (objects stay valid; only
@@ -570,21 +577,27 @@ fn m_structural(kind: DerivedKind, f: B, g: B, h: B) -> u64 {
     let key = [tag, f.0, g.0, h.0].iter().fold(0x243F_6A88_85A3_08D3u64, |k, &p| {
         (k ^ p).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)
     });
-    let parts = (f.0, g.0, h.0);
-    if let Some(id) = STRUCT_DERIVED.with(|t| t.borrow().get(&key).copied())
-        && let Some(d) = try_get_derived(id)
-        && d.kind == kind
-        && (d.f.0, d.g.0, d.h.0) == parts
-        && !crate::region::is_short_lived(id)
-    {
+    let same = |id: &u64| {
+        try_get_derived(*id).is_some_and(|d| d.kind == kind && [d.f.0, d.g.0, d.h.0] == [f.0, g.0, h.0])
+    };
+    let recording = crate::region::recording();
+    let found = STRUCT_DERIVED.with(|t| {
+        let t = t.borrow();
+        let short = || t.short_lived.get(&key).copied().filter(&same);
+        t.kept.get(&key).copied().filter(&same).or_else(|| if recording { short() } else { None })
+    });
+    if let Some(id) = found {
         return id;
     }
     let d = Derived { kind, f, g, h, bl: None, sc: None };
-    // Made only of values older than an open region: keep it, so the next compile finds
-    // it here instead of building it again (#174).
-    let id = if crate::region::any_born([f, g, h]) { store_derived(d) } else { store_unrecorded(d) };
+    // The compiler makes most of its trains of its own functions, so the next compile makes
+    // the same ones: those are kept. A part born in the open region goes with the region,
+    // and so does a train with a number, as numbers can come from the source text.
+    let short = recording && (crate::region::any_born([f, g, h]) || [f, g, h].iter().any(|b| b.is_f64() || b.is_c32()));
+    let id = if short { store_derived(d) } else { store_unrecorded(d) };
     STRUCT_DERIVED.with(|t| {
         let mut t = t.borrow_mut();
+        let t = if short { &mut t.short_lived } else { &mut t.kept };
         if t.len() >= STRUCT_DERIVED_MAX {
             t.clear();
         }

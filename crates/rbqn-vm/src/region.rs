@@ -62,24 +62,19 @@ pub(crate) fn ns_born(ns: B) {
     with_top(|b| b.ns.push(ns));
 }
 
-/// True when functions or modifiers among `parts` were born in an open region, so a value
-/// made of them cannot outlive it.
+/// True inside a region that is not paused.
+pub(crate) fn recording() -> bool {
+    OPEN.get() && STACK.with(|s| matches!(s.borrow().last(), Some(Some(_))))
+}
+
+/// True when a function or modifier among `parts` was born in an open region, so a value
+/// made of it must not outlive that region.
 pub(crate) fn any_born(parts: [B; 3]) -> bool {
     OPEN.get()
         && STACK.with(|s| {
             s.borrow().iter().flatten().any(|r| {
                 parts.iter().any(|&b| (b.is_fun() || b.is_md()) && r.derived.contains_key(&derived_id(b)))
             })
-        })
-}
-
-/// True when recording is paused and derived object `id` was born in an open region: it
-/// may be freed soon, so a value that outlives the region must not name it.
-pub(crate) fn is_short_lived(id: u64) -> bool {
-    OPEN.get()
-        && STACK.with(|s| {
-            let s = s.borrow();
-            matches!(s.last(), Some(None)) && s.iter().flatten().any(|b| b.derived.contains_key(&id))
         })
 }
 
@@ -310,7 +305,9 @@ pub(crate) fn compile(compiler: B, runtime: &[B], names: &[String], depth: f64, 
     let text = |s: &mut dyn Iterator<Item = char>| tag_arr(BqnArr::new_vec_c32(s.map(|c| c as u32).collect()));
     find_persistent(compiler);
 
-    let entry = Entry::push(Some(Births::default()), ArrRegion::open());
+    // Room for a compile, so the table does not grow step by step.
+    let births = Births { derived: IdMap::with_capacity_and_hasher(850, Default::default()), ns: Vec::new() };
+    let entry = Entry::push(Some(births), ArrRegion::open());
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let names_b = if names.is_empty() {
             tag_arr(BqnArr::empty_harr())
