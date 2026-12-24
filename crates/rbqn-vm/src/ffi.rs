@@ -423,21 +423,14 @@ fn mem_of(addr: usize, args: &[Buf]) -> Mem {
     }
 }
 
-/// Nothing is ever mapped in the first page, so an address there is a null pointer or
-/// an offset or field of one.
-const NULL_PAGE: usize = 4096;
-
-/// Reject the `len` bytes at `addr` if they can't be valid: null, wrapped around the
-/// address space, or outside a buffer RBQN knows. Passing doesn't prove C's memory valid.
-fn check_access(addr: usize, len: usize, mem: Mem, name: &str) {
-    if addr < NULL_PAGE { throw(format!("•FFI: {} on a null pointer", name)); }
-    let end = addr.checked_add(len).unwrap_or_else(|| throw(format!("•FFI: {} outside the address space", name)));
+/// Reject the `len` bytes at `addr` if they leave a buffer RBQN knows or it is freed.
+fn check_mem(op: &str, addr: usize, len: usize, mem: Mem) {
     match mem {
         Mem::C => {}
-        Mem::Kept(lo, hi) => if addr < lo || end > hi {
-            throw(format!("•FFI: {} outside the {} bytes the pointer points into", name, hi - lo));
+        Mem::Kept(lo, hi) => if addr < lo || addr + len > hi {
+            throw(format!("•FFI: {op} outside the {} bytes the pointer points into", hi - lo));
         }
-        Mem::Freed => throw(format!("•FFI: {} on a pointer into a list argument, which is freed when its call returns", name)),
+        Mem::Freed => throw(format!("•FFI: {op} on a pointer into a list argument, which is freed when its call returns")),
     }
 }
 
@@ -450,12 +443,12 @@ fn read(c: &Conv, buf: &[u8], args: &[Buf]) -> B {
                 // NOTE: a pointer result with a BQN element type is read up to a zero element (C string).
                 let addr = u64::from_le_bytes(buf[..8].try_into().unwrap()) as usize;
                 if addr == 0 { return bytes_to_list(bq, &[]); }
-                check_access(addr, 1, Mem::C, "string result");
+                check_addr("string read", addr, 0);
                 let w = size_of(e);
                 let mut n = 0usize;
                 // SAFETY: the •FFI contract (README, `•FFI`), which only the BQN program can
                 // keep: a result declared `*:c8` or the like points to readable elements up
-                // to and including a zero one, as a C string does. `check_access` rejected
+                // to and including a zero one, as a C string does. `check_addr` rejected
                 // what can't be valid; a wrong declaration is still undefined behaviour.
                 unsafe {
                     while (0..w).any(|i| *((addr + n * w + i) as *const u8) != 0) { n += 1; }
@@ -519,6 +512,31 @@ fn offset_addr(p: &PtrObj, off: i64) -> usize {
     (p.addr as i64).wrapping_add(off.wrapping_mul(p.stride as i64)) as usize
 }
 
+/// No supported system maps anything below this address.
+const FIRST_PAGE: usize = 4096;
+
+/// `addr`, or a BQN error when no object of `len` bytes can be there: a null pointer (a C
+/// function's usual "no result"), an offset from one, or a range past the address space.
+/// Any other address is the BQN program's promise (#128).
+fn check_addr(op: &str, addr: usize, len: usize) -> usize {
+    if addr < FIRST_PAGE {
+        throw(format!("•FFI: {op} through a null pointer (address {addr})"));
+    }
+    if addr.checked_add(len).is_none_or(|end| end > isize::MAX as usize) {
+        throw(format!("•FFI: {op} outside the address space (address {addr})"));
+    }
+    addr
+}
+
+/// The address `off` strides from `p`. A null `p` is an error at any offset, and so is
+/// leaving a buffer RBQN knows.
+fn target_addr(op: &str, p: &PtrObj, off: i64, len: usize) -> usize {
+    check_addr(op, p.addr, 0);
+    let addr = check_addr(op, offset_addr(p, off), len);
+    check_mem(op, addr, len, p.mem);
+    addr
+}
+
 /// Pointer-object methods: 0 Read, 1 Write, 2 Add, 3 Sub, 4 Cast, 5 Field.
 pub fn ptr_call(id: usize, op: u8, w: Option<B>, x: B) -> B {
     let p = lock(&PTR_OBJS)[id].clone();
@@ -528,10 +546,9 @@ pub fn ptr_call(id: usize, op: u8, w: Option<B>, x: B) -> B {
     match op {
         0 => {
             let e = typed("Read");
-            let addr = offset_addr(&p, int_arg(x, "offset"));
-            check_access(addr, size_of(&e.ty), p.mem, "Read");
+            let addr = target_addr("Read", &p, int_arg(x, "offset"), size_of(&e.ty));
             // SAFETY: the •FFI contract (README, `•FFI`), which only the BQN program can
-            // keep: size_of(elem) initialised bytes are readable at `addr`. `check_access`
+            // keep: size_of(elem) initialised bytes are readable at `addr`. `target_addr`
             // proves it for buffers RBQN keeps and rejects null and freed ones; for C's
             // memory a wrong type or offset is still undefined behaviour. u8 has alignment
             // 1, the size is below 2^48, and `read` copies out before anything can write.
@@ -541,8 +558,7 @@ pub fn ptr_call(id: usize, op: u8, w: Option<B>, x: B) -> B {
         1 => {
             let e = typed("Write");
             let off = w.map_or(0, |w| int_arg(w, "offset"));
-            let addr = offset_addr(&p, off);
-            check_access(addr, size_of(&e.ty), p.mem, "Write");
+            let addr = target_addr("Write", &p, off, size_of(&e.ty));
             let mut m = Marsh::default();
             let mut tmp = vec![0u8; size_of(&e.ty)];
             m.write(&e, x, &mut tmp);
