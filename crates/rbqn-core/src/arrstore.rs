@@ -150,6 +150,14 @@ pub fn key_freed(key: u64, freed: &[u64]) -> bool {
 
 fn queue_freed(addr: usize) {
     let mut q = FREED.lock().unwrap_or_else(|e| e.into_inner());
+    // A program that never touches the GPU never drains the queue. Addresses are reused, so
+    // dropping repeats bounds it by the arrays alive at once, not by the arrays freed (#174).
+    if q.len() == q.capacity() && q.len() >= 4096 {
+        q.sort_unstable();
+        q.dedup();
+        let n = q.len();
+        q.reserve(n);
+    }
     q.push(addr as u64);
     FREED_PENDING.store(true, Ordering::Release);
 }
@@ -854,6 +862,17 @@ mod tests {
         assert_eq!(get_arr(w.b()).unwrap().shape, vec![5]);
         drop(a);
         drop(w); // last count: frees
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // needs malloc's address reuse
+    fn freed_queue_stays_bounded_when_nobody_drains_it() {
+        track_frees();
+        for i in 0..100_000 {
+            drop(tag_arr_owned(BqnArr::new_vec_f64(vec![f64::from(i)])));
+        }
+        let n = FREED.lock().unwrap().len();
+        assert!(n < 20_000, "{n} addresses queued");
     }
 
     #[test]
