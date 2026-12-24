@@ -9,10 +9,10 @@ use rbqn::exec::exec_string;
 use rbqn_core::array::BqnArr;
 use rbqn_core::error::BqnError;
 use rbqn_core::B;
-use rbqn_vm::compiler::compile_all;
+use rbqn_vm::compiler::{Source, compile_source};
 use rbqn_vm::derive::c1;
 use rbqn_vm::scope::Scope;
-use rbqn_vm::vm::{get_arr, tag_arr};
+use rbqn_vm::vm::get_arr;
 
 
 /// Stack for the interpreter thread. Reserved virtual memory: pages are only
@@ -245,151 +245,25 @@ pub(crate) fn exec_repl_line(
     }
 }
 
-/// Build a BQN varNames value (list of strings) from Rust strings.
-fn build_var_names_b(names: &[String]) -> B {
-    if names.is_empty() {
-        return tag_arr(BqnArr::empty_harr());
-    }
-    let name_arrs: Vec<B> = names.iter().map(|name| {
-        let chars: Vec<u32> = name.chars().map(|c| c as u32).collect();
-        tag_arr(BqnArr::new_vec_c32(chars))
-    }).collect();
-    tag_arr(BqnArr::from_b_vec(name_arrs))
-}
-
-/// Extract the nameList from compiler tokenInfo: tokenInfo[2][0].
-fn extract_name_list(token_info_b: B) -> Option<Vec<String>> {
-    let ti_arr = get_arr(token_info_b)?;
-    let ti2 = ti_arr.get(2).ok()?;
-    let ti2_arr = get_arr(ti2)?;
-    let name_list_b = ti2_arr.get(0).ok()?;
-    let nl_arr = get_arr(name_list_b)?;
-
-    let mut names = Vec::with_capacity(nl_arr.ia());
-    for i in 0..nl_arr.ia() {
-        let name_b = nl_arr.get(i).ok()?;
-        if let Some(name_arr) = get_arr(name_b) {
-            let s: String = (0..name_arr.ia())
-                .filter_map(|j| {
-                    name_arr.get(j).ok().and_then(|b| {
-                        if b.is_c32() {
-                            b.o2c().ok().and_then(char::from_u32)
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .collect();
-            names.push(s);
-        } else {
-            names.push(String::new());
-        }
-    }
-    Some(names)
-}
-
-/// Extract varIDs from body[0]'s index 2.
-fn extract_var_ids(bodies_b: B) -> Option<Vec<usize>> {
-    let bodies_arr = get_arr(bodies_b)?;
-    let body0 = bodies_arr.get(0).ok()?;
-    let body0_arr = get_arr(body0)?;
-    if body0_arr.ia() < 3 { return None; }
-    let var_ids_b = body0_arr.get(2).ok()?;
-    let var_ids_arr = get_arr(var_ids_b)?;
-    let mut ids = Vec::with_capacity(var_ids_arr.ia());
-    for i in 0..var_ids_arr.ia() {
-        let v = var_ids_arr.get(i).ok()?;
-        ids.push(v.o2f() as usize);
-    }
-    Some(ids)
-}
-
 fn exec_repl_line_inner(
     rt: &bootstrap::Runtime,
     code: &str,
     state: &mut ReplState,
 ) -> rbqn_core::Result<B> {
-    // Build compiler arguments with accumulated variable names
-    let rt_arr = tag_arr(BqnArr::from_b_vec(rt.runtime.clone()));
-    let sys_fn = rbqn_vm::derive::m_sys_fn(100);
-    let var_names_b = build_var_names_b(&state.var_names);
-    // NOTE: CBQN uses depth -1 for REPL variables (loose mode).
-    // The BQN compiler recognizes depth -1 as "existing REPL scope" variables.
-    let var_depths: Vec<f64> = vec![-1.0; state.var_names.len()];
-    let var_depths_b = tag_arr(BqnArr::new_vec_f64(var_depths));
-    let comp_args = tag_arr(BqnArr::from_b_vec(vec![rt_arr, sys_fn, var_names_b, var_depths_b]));
-
-    // Call compiler: compiler(args, source) -> ⟨bc, objs, blocks, bodies, indices, tokenInfo⟩
-    let comp_result = rbqn_vm::vm::compile_call(rt.compiler, comp_args, code, None);
-
-    let comp_arr = get_arr(comp_result)
-        .ok_or_else(|| BqnError::Domain("compiler did not return an array".into()))?;
-
-    let bc_b = comp_arr.get(0).map_err(|e| BqnError::Domain(e.to_string()))?;
-    let objs_b = comp_arr.get(1).map_err(|e| BqnError::Domain(e.to_string()))?;
-    let blocks_b = comp_arr.get(2).map_err(|e| BqnError::Domain(e.to_string()))?;
-    let bodies_b = comp_arr.get(3).map_err(|e| BqnError::Domain(e.to_string()))?;
-
-    let indices_b = comp_arr.get(4).unwrap_or(B::SENTINEL);
-    let token_info_b = comp_arr.get(5).unwrap_or(B::SENTINEL);
-
-    let bc_arr = get_arr(bc_b)
-        .ok_or_else(|| BqnError::Domain("compiler bc is not an array".into()))?;
-    let mut bc: Vec<i32> = bc_arr.i32_iter().map_err(|e| BqnError::Domain(e.to_string()))?;
-    // The compiler marks a variable's last read VARU (read, then unset). Session
-    // variables outlive the line, so read them plainly (#87).
-    {
-        use rbqn_vm::bytecode::{bc_len, Op};
-        let mut pc = 0;
-        while pc < bc.len() {
-            let Some(op) = Op::from_u32(bc[pc] as u32) else { break };
-            if op == Op::VARU {
-                bc[pc] = Op::VARO as i32;
-            }
-            pc += bc_len(op) as usize;
-        }
-    }
-
-    let objs: Vec<B> = if let Some(objs_arr) = get_arr(objs_b) {
-        (0..objs_arr.ia()).map(|i| objs_arr.get(i).unwrap_or(B::SENTINEL)).collect()
-    } else {
-        vec![]
-    };
-    let blocks: Vec<B> = if let Some(blocks_arr) = get_arr(blocks_b) {
-        (0..blocks_arr.ia()).map(|i| blocks_arr.get(i).unwrap_or(B::SENTINEL)).collect()
-    } else {
-        vec![]
-    };
-    let bodies: Vec<B> = if let Some(bodies_arr) = get_arr(bodies_b) {
-        (0..bodies_arr.ia()).map(|i| bodies_arr.get(i).unwrap_or(B::SENTINEL)).collect()
-    } else {
-        vec![]
-    };
-
-    // Extract nameList and varIDs before compile_all
-    let name_list = extract_name_list(token_info_b);
-    let var_ids = extract_var_ids(bodies_b);
+    // The compiler learns the session's variables by name; depth -1 (loose, as CBQN) lets
+    // a line redefine them. All variables (old + new) get positions at depth 0.
     let prev_var_count = state.var_names.len();
-
-    let src_chars2: Vec<u32> = code.chars().map(|c| c as u32).collect();
-    let src_b2 = tag_arr(BqnArr::new_vec_c32(src_chars2));
-
-    // Compile without passing a scope — the compiler already knows about
-    // existing variables via varNames. All variables (old + new) are assigned
-    // positions at depth 0 in the body's scope.
-    let block = compile_all(
-        &bc,
-        objs,
-        &blocks,
-        &bodies,
-        indices_b,
-        token_info_b,
-        src_b2,
-        B::SENTINEL,
-        None,
+    let (block, vars) = compile_source(&Source {
+        compiler: rt.compiler,
+        runtime: &rt.runtime,
+        var_names: &state.var_names,
+        var_depth: -1.0,
+        src: code,
+        name: None,
+        path: None,
         // NOTE: top-level `⇐` shows the value, as in CBQN; reads stay VARO.
-        rbqn_vm::compiler::NS_RESULT_REPL,
-    );
+        ns_result: rbqn_vm::compiler::NS_RESULT_REPL,
+    })?;
 
     let body = block.bodies[0].clone();
     let var_am = body.var_am;
@@ -422,7 +296,7 @@ fn exec_repl_line_inner(
     // Positions 0..prev_var_count-1 keep their names.
     // New positions get names from nameList + varIDs.
     let mut new_names = state.var_names.clone();
-    if let (Some(nl), Some(ids)) = (&name_list, &var_ids) {
+    if let (Some(nl), Some(ids)) = (&vars.names, &vars.slots) {
         for i in prev_var_count..var_am as usize {
             if i < ids.len() && ids[i] < nl.len() {
                 new_names.push(nl[ids[i]].clone());

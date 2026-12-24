@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
 use rbqn_core::B;
+use rbqn_core::array::BqnArr;
+use rbqn_core::error::BqnError;
 
 use crate::block::{Block, Body, Comp, CompKind, arg_count};
 use crate::bytecode::Op;
@@ -128,6 +130,103 @@ fn build_all_var_gids(
 /// top-level reads stay VARO, since the REPL scope outlives the line and a
 /// last-use VARU would clear a variable later lines still read.
 pub const NS_RESULT_REPL: i32 = 2;
+
+/// What to compile, for `compile_source`.
+pub struct Source<'a> {
+    /// The self-hosted compiler and the primitive values it hands out.
+    pub compiler: B,
+    pub runtime: &'a [B],
+    /// Variables that already exist (REPL), and the depth the compiler sees them at:
+    /// -1 they may be redefined, 0 they may not.
+    pub var_names: &'a [String],
+    pub var_depth: f64,
+    pub src: &'a str,
+    /// File name for compile errors, and the path recorded for run-time errors.
+    pub name: Option<&'a str>,
+    pub path: Option<&'a str>,
+    pub ns_result: i32,
+}
+
+/// Names of the program's variables, when the compiler reports them: every name it saw,
+/// and per slot of the top-level scope the index of its name.
+pub struct VarInfo {
+    pub names: Option<Vec<String>>,
+    pub slots: Option<Vec<usize>>,
+}
+
+/// Run the self-hosted compiler on a source text and build its block. Everything the
+/// compiler allocated is freed on return, except what the block refers to
+/// (`crate::region`). Throws on a compile error.
+pub fn compile_source(s: &Source) -> rbqn_core::Result<(Arc<Block>, VarInfo)> {
+    // SAFETY: `VarInfo` is strings and indices, and `compile_garbage` only reads `s`.
+    unsafe { crate::region::run(|| compile_garbage(s)) }
+}
+
+/// The body of `compile_source`, without the freeing.
+fn compile_garbage(s: &Source) -> rbqn_core::Result<(Arc<Block>, VarInfo)> {
+    use crate::vm::tag_arr;
+    let string = |s: &str| tag_arr(BqnArr::new_vec_c32(s.chars().map(|c| c as u32).collect()));
+    let elems = |b: B| -> Vec<B> {
+        get_arr(b).map_or(vec![], |a| (0..a.ia()).map(|i| a.get(i).unwrap_or(B::SENTINEL)).collect())
+    };
+
+    // Compiler arguments: ⟨runtime, •BQN_SYS, varNames, varDepths⟩
+    let runtime = tag_arr(BqnArr::from_b_vec(s.runtime.to_vec()));
+    let (names, depths) = if s.var_names.is_empty() {
+        (BqnArr::empty_harr(), BqnArr::new_vec_i32(vec![]))
+    } else {
+        (
+            BqnArr::from_b_vec(s.var_names.iter().map(|n| string(n)).collect()),
+            BqnArr::new_vec_f64(vec![s.var_depth; s.var_names.len()]),
+        )
+    };
+    let args = tag_arr(BqnArr::from_b_vec(vec![
+        runtime,
+        crate::derive::m_sys_fn(100),
+        tag_arr(names),
+        tag_arr(depths),
+    ]));
+
+    // ⟨bc, objs, blocks, bodies, indices?, tokenInfo?⟩
+    let out = crate::vm::compile_call(s.compiler, args, s.src, s.name);
+    let out = get_arr(out).ok_or_else(|| BqnError::Domain("compiler did not return an array".into()))?;
+    let field = |i: usize| out.get(i).map_err(|e| BqnError::Domain(e.to_string()));
+    let bc = get_arr(field(0)?).ok_or_else(|| BqnError::Domain("compiler bc is not an array".into()))?;
+    let mut bc: Vec<i32> = bc.i32_iter().map_err(|e| BqnError::Domain(e.to_string()))?;
+    let (objs, blocks, bodies) = (elems(field(1)?), elems(field(2)?), elems(field(3)?));
+    let indices = out.get(4).unwrap_or(B::SENTINEL);
+    let token_info = out.get(5).unwrap_or(B::SENTINEL);
+
+    // The compiler marks a variable's last read VARU (read, then unset). Session
+    // variables outlive the line, so read them plainly (#87).
+    if s.ns_result == NS_RESULT_REPL {
+        let mut pc = 0;
+        while let Some(op) = bc.get(pc).and_then(|&o| Op::from_u32(o as u32)) {
+            if op == Op::VARU {
+                bc[pc] = Op::VARO as i32;
+            }
+            pc += crate::bytecode::bc_len(op) as usize;
+        }
+    }
+
+    // Names are tokenInfo[2][0]; the slots of body 0 are bodies[0][2].
+    let at = |b: B, i: usize| get_arr(b).and_then(|a| a.get(i).ok());
+    let names = at(token_info, 2).and_then(|t| at(t, 0)).filter(|b| b.is_arr());
+    let slots = bodies.first().and_then(|&b| at(b, 2)).filter(|b| b.is_arr());
+    let vars = VarInfo {
+        names: names.map(|n| elems(n).into_iter().map(crate::derive::b_to_string_pub).collect()),
+        slots: slots.map(|v| elems(v).into_iter().map(|i| i.o2f() as usize).collect()),
+    };
+
+    let block = compile_all(
+        &bc, objs, &blocks, &bodies, indices, token_info,
+        string(s.src),
+        s.path.map_or(B::SENTINEL, string),
+        None,
+        s.ns_result,
+    );
+    Ok((block, vars))
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn compile_all(

@@ -135,6 +135,25 @@ pub struct Tls {
     /// Recycled (operand stack, scope-chain) vector pairs. Only touched by
     /// `Frame::enter`/`Frame::drop`, which never re-enter while holding it.
     pub frames: std::cell::UnsafeCell<Vec<(Vec<crate::vm::Slot>, Vec<ScRef>)>>,
+    /// Serial of the open region (`crate::region`), 0 when none is open, and the last used one.
+    region: std::cell::Cell<u64>,
+    last_region: std::cell::Cell<u64>,
+}
+
+/// Open a region (scopes made from now on carry its serial) or close it.
+pub(crate) fn set_region_open(open: bool) {
+    TLS.with(|t| {
+        if open {
+            t.last_region.set(t.last_region.get() + 1);
+        }
+        t.region.set(if open { t.last_region.get() } else { 0 });
+    })
+}
+
+/// Serial of the open region, 0 when none is open.
+#[inline(always)]
+fn open_region() -> u64 {
+    TLS.with(|t| t.region.get())
 }
 
 std::thread_local! {
@@ -143,6 +162,8 @@ std::thread_local! {
             depth: std::cell::Cell::new(0),
             scopes: std::cell::UnsafeCell::new(Vec::new()),
             frames: std::cell::UnsafeCell::new(Vec::new()),
+            region: std::cell::Cell::new(0),
+            last_region: std::cell::Cell::new(0),
         })
     };
 }
@@ -160,6 +181,8 @@ pub struct Scope {
     /// which is the safe default. Only `release_owned` releases, and only for a scope
     /// no closure, namespace or running block can still reach.
     pub owned: std::cell::RefCell<Vec<B>>,
+    /// Region this scope was made in (`crate::region`), 0 for none. See `barrier`.
+    pub(crate) region: u64,
 }
 
 impl Scope {
@@ -172,6 +195,16 @@ impl Scope {
             ext: None,
             vars: std::cell::RefCell::new(vars),
             owned: std::cell::RefCell::new(Vec::new()),
+            region: open_region(),
+        }
+    }
+
+    /// Every store of a value into this scope passes here: if the scope is older than the
+    /// open region, the region's values may outlive it, so it must free nothing.
+    #[inline(always)]
+    fn barrier(&self) {
+        if self.region < open_region() {
+            rbqn_core::arrstore::region_escape();
         }
     }
 
@@ -218,6 +251,7 @@ impl Scope {
                 s.body = body.clone();
             }
             s.var_am = var_am;
+            s.region = t.region.get();
             s.vars.get_mut().reset(var_am as usize, init_vars);
             return rc;
         }
@@ -267,7 +301,9 @@ impl Scope {
     }
 
     /// Write a variable at the given position.
+    #[inline]
     pub fn var_set(&self, pos: usize, val: B) {
+        self.barrier();
         self.vars.borrow_mut()[pos] = val;
     }
 }
@@ -386,6 +422,7 @@ pub fn v_set(pscs: &[ScRef], s: B, x: B, upd: bool, chk: bool) {
                     v_tag_error(prev, true);
                 }
             }
+            sc.barrier();
             ext.vars.borrow_mut()[p] = x;
         } else {
             rbqn_core::error::throw("v_set: no scope extension for EXT ref");
@@ -554,6 +591,7 @@ pub fn v_seth(pscs: &[ScRef], s: B, x: B) -> bool {
         let p = s.v_pos() as usize;
         let sc = &pscs[d];
         if let Some(ref ext) = sc.ext {
+            sc.barrier();
             ext.vars.borrow_mut()[p] = x;
             true
         } else {
