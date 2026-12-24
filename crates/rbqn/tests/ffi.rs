@@ -200,6 +200,21 @@ fn pointer_objects() {
     assert_eq!(eval_lib(&format!("{setup}((p.Add 3).Sub 2).Read 0")), "⟨ 1 10 ⟩");
 }
 
+// #128: a null result is how C says "nothing". Reading or writing through it is a BQN
+// error, not a crash of the process.
+#[test]
+fn null_pointers_error() {
+    let p = "f←\"@\" •FFI \"*u8\"‿\"getenv\"‿\"*u8:c8\" ⋄ p←F ⟨\"RBQN_TEST_NOT_SET\"⟩ ⋄ ";
+    for op in ["p.Read 0", "0 p.Write 1", "p.Read 1e6", "(p.Add 1e6).Read ¯1e6", "(p.Cast \"{i32,f64}\").Field 1 ⋄ ((p.Cast \"{i32,f64}\").Field 1).Read 0"] {
+        let e = eval_err(&format!("{p}{op}"));
+        assert!(e.contains("null pointer"), "{op}: {e}");
+    }
+    let e = eval_err(&format!("{p}(p.Sub 5).Read 0"));
+    assert!(e.contains("outside the address space"), "{e}");
+    // An error like any other: `⎊` catches it.
+    assert_eq!(eval(&format!("{p}{{p.Read 𝕩}}⎊¯1 0")), "¯1");
+}
+
 #[test]
 fn pointer_cast_and_pass_back() {
     need_cc!();
