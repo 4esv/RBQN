@@ -60,6 +60,7 @@ impl BqnArr {
 impl Drop for BqnArr {
     fn drop(&mut self) {
         self.release_owned();
+        crate::arrstore::region_gone(self as *const BqnArr as usize);
     }
 }
 

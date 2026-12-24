@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use rbqn_core::value::B;
+use rbqn_core::{Val, value::B};
 
 use crate::namespace::NSDesc;
 use crate::scope::Scope;
@@ -11,13 +11,17 @@ pub enum CompKind {
     Repl,
 }
 
+/// What every block of one compiled program shares. It owns a count of each array here,
+/// so a program's constants and source are freed with its last block (#174). The bytecode
+/// embeds `objs` handles as immediates: a constant pushed on the stack takes a count of
+/// its own (`Slot::read`).
 #[derive(Debug)]
 pub struct Comp {
-    pub src: B,
-    pub fullpath: B,
-    pub indices: B,
-    pub name_list: B,
-    pub objs: Vec<B>,
+    pub src: Val,
+    pub fullpath: Val,
+    pub indices: Val,
+    pub name_list: Val,
+    pub objs: Vec<Val>,
     pub kind: CompKind,
     pub block_am: u32,
 }

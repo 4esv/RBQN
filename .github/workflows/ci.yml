@@ -196,7 +196,7 @@ jobs:
         run: cargo miri test -p rbqn-vm
 
   # NOTE: libFuzzer smoke over the three targets in fuzz/ (#172). Fork mode (bench/fuzz/run.sh)
-  # because every eval leaks about 1 MB; any Rust panic inside a primitive, 2 s hang or crash fails the job.
+  # because a program's blocks and scopes are never freed (#161); any Rust panic inside a primitive, 2 s hang or crash fails the job.
   fuzz-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 30

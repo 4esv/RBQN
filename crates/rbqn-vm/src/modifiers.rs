@@ -129,6 +129,16 @@ fn assembled(r: B) -> B {
     r
 }
 
+/// The recorded list may be about to be freed (#174).
+pub(crate) fn forget_assembled() {
+    ASSEMBLED.with(|a| a.set(0));
+}
+
+/// The runtime's `⌾` and `⚇`, if runtime1 is built.
+pub(crate) fn rt_fallbacks() -> [Option<B>; 2] {
+    [&RT_UNDER, &RT_DEPTH].map(|m| *m.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// True once if `r` is the list `assembled` recorded last (#161). The caller owns its count.
 pub(crate) fn take_assembled(r: B) -> bool {
     r.0 != 0 && ASSEMBLED.with(|a| a.replace(0)) == r.0

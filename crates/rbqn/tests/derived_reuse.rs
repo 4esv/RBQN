@@ -25,7 +25,8 @@ fn structural_derived_objects_are_shared() {
     assert!(big - small < 100, "1000 more calls built {} more derived objects", big - small);
 
     // Compiling `1` through the self-hosted compiler: 1309 derived objects per call
-    // before #174, 684 after (the rest have array operands or fresh closures).
+    // before #174, under 900 after (the rest have array operands or fresh closures, and go
+    // when the compile ends: eval_reclaim.rs).
     fmt(&b, "1");
     let before = derived_allocated();
     for _ in 0..20 {

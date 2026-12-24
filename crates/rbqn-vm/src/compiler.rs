@@ -158,12 +158,14 @@ pub fn compile_all(
         } else { B::SENTINEL }
     } else { B::SENTINEL };
 
+    // SAFETY: the caller holds a count of every argument until this returns.
+    let own = |b: B| unsafe { rbqn_core::arrstore::share(b) };
     let comp = Arc::new(Comp {
-        src,
-        fullpath,
-        indices,
-        name_list,
-        objs,
+        src: own(src),
+        fullpath: own(fullpath),
+        indices: own(indices),
+        name_list: own(name_list),
+        objs: objs.into_iter().map(own).collect(),
         kind: CompKind::Unknown,
         block_am: 0,
     });
@@ -392,8 +394,10 @@ fn compile_block(
                 match op {
                     Some(Op::PUSH) => {
                         let obj_idx = bc[c + 1] as usize;
-                        let obj = comp.objs[obj_idx];
-                        new_bc.push(if obj.is_val() { Op::ADDI as i32 } else { Op::ADDU as i32 });
+                        let obj = comp.objs[obj_idx].b();
+                        // ADDI counts the constant, ADDU does not need to.
+                        let counted = rbqn_core::arrstore::is_owned_kind(obj);
+                        new_bc.push(if counted { Op::ADDI as i32 } else { Op::ADDU as i32 });
                         new_bc.push(obj.0 as i32);
                         new_bc.push((obj.0 >> 32) as i32);
                     }
@@ -507,7 +511,7 @@ fn compile_block(
                         // Convert FLDO to FLDG by resolving name via nameList + str2gid
                         // (matches CBQN: case FLDO: FLDG, str2gid(IGetU(nameList, c[1])))
                         let raw_idx = bc[c + 1] as usize;
-                        let name_list = comp.name_list;
+                        let name_list = comp.name_list.b();
                         if name_list.is_arr() {
                             if let Some(nl_arr) = get_arr(name_list) {
                                 if raw_idx < nl_arr.ia() {
@@ -534,7 +538,7 @@ fn compile_block(
                     Some(Op::ALIM) => {
                         // Convert ALIM name index via nameList + str2gid (same as FLDO)
                         let raw_idx = bc[c + 1] as usize;
-                        let name_list = comp.name_list;
+                        let name_list = comp.name_list.b();
                         if name_list.is_arr() {
                             if let Some(nl_arr) = get_arr(name_list) {
                                 if raw_idx < nl_arr.ia() {
@@ -611,11 +615,11 @@ fn compile_block(
                     B::SENTINEL
                 };
                 let ns = if bo_ia >= 4 {
-                    build_ns_desc(var_ids_b, export_mask_b, comp.name_list, imm, ty)
+                    build_ns_desc(var_ids_b, export_mask_b, comp.name_list.b(), imm, ty)
                 } else {
                     None
                 };
-                let gids = build_all_var_gids(var_ids_b, comp.name_list, imm, ty, final_vam as usize);
+                let gids = build_all_var_gids(var_ids_b, comp.name_list.b(), imm, ty, final_vam as usize);
                 (ns, gids)
             } else {
                 (None, vec![-1i32; final_vam as usize])

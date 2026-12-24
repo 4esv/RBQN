@@ -19,9 +19,10 @@ bench/fuzz/run.sh expr 120                    # smoke, what CI runs (fmt and byt
 bench/fuzz/run.sh expr 86400 2>&1 | grep --line-buffered -v NEW_FUNC > bench/fuzz/logs/$(date +%F).txt   # long run
 ```
 
-`run.sh` uses `-fork=1`: every eval leaks about 1 MB (the interpreter does not free what the
-self-hosted compiler allocates) and costs about 15 ms to 40 ms, so one process would reach the 2 GB
-limit after about 2000 execs. Each target calls `tick()`, and with `RBQN_FUZZ_MAX_EXECS=1200` (set by
+`run.sh` uses `-fork=1`: the interpreter does not free a program's blocks and scopes (#161), so one
+process grows with every exec. Until #174 it also kept what the self-hosted compiler allocated, about
+1 MB per exec here, and reached the 2 GB limit after about 2000 execs. An exec costs about 15 ms to
+40 ms. Each target calls `tick()`, and with `RBQN_FUZZ_MAX_EXECS=1200` (set by
 `run.sh`) the process exits with status 0 after 1200 inputs; fork mode then starts a fresh child on
 the grown corpus. Without that, a child that hit the RSS limit made the parent exit (twice in the first
 long run, even with `-ignore_ooms=1`). An `oom-*` file can therefore still be a leak and not a bug:

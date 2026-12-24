@@ -168,9 +168,19 @@ pub struct Derived {
 
 static DERIVED_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Derived objects allocated so far on any thread (ids are never reused).
+/// Derived objects created under the id of a freed one, and freed ones, on any thread.
+static DERIVED_REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DERIVED_FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Derived objects created so far on any thread.
 pub fn derived_allocated() -> u64 {
-    DERIVED_COUNTER.load(std::sync::atomic::Ordering::Relaxed) - 1
+    use std::sync::atomic::Ordering::Relaxed;
+    DERIVED_COUNTER.load(Relaxed) - 1 + DERIVED_REUSED.load(Relaxed)
+}
+
+/// Derived objects in the stores of all threads now.
+pub fn derived_live() -> u64 {
+    derived_allocated() - DERIVED_FREED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn next_derived_id() -> u64 {
@@ -178,22 +188,70 @@ fn next_derived_id() -> u64 {
 }
 
 pub fn store_derived(d: Derived) -> u64 {
-    let id = next_derived_id();
+    let id = store_unrecorded(d);
+    crate::region::derived_born(id);
+    id
+}
+
+/// `store_derived` for an object that outlives an open region.
+fn store_unrecorded(d: Derived) -> u64 {
     let d = std::rc::Rc::new(d);
     DERIVED_STORE.with(|s| {
-        let mut v = s.borrow_mut();
+        let mut s = s.borrow_mut();
+        let id = match s.free.pop() {
+            Some(id) => {
+                DERIVED_REUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                id
+            }
+            None => next_derived_id(),
+        };
         let i = id as usize;
-        if v.len() <= i {
-            v.resize(i + 1, None);
+        if s.objs.len() <= i {
+            s.objs.resize(i + 1, None);
         }
-        v[i] = Some(d);
+        s.objs[i] = Some(d);
+        id
+    })
+}
+
+/// Drop derived objects nothing can reach any more (#174) and reuse their ids. Under the
+/// quarantine ids are not reused, so a missed reference throws instead of calling another
+/// function.
+pub(crate) fn free_derived(ids: impl Iterator<Item = u64>) {
+    let reuse = !rbqn_core::arrstore::quarantine_enabled();
+    let mut gone = Vec::new(); // dropped after the store borrow ends
+    DERIVED_STORE.with(|s| {
+        let mut s = s.borrow_mut();
+        for id in ids {
+            if let Some(d) = s.objs.get_mut(id as usize).and_then(Option::take) {
+                gone.push(d);
+                if reuse {
+                    s.free.push(id);
+                }
+                SCALAR_OP.with(|t| {
+                    if let Some(op) = t.borrow_mut().get_mut(id as usize) {
+                        *op = 0xFF;
+                    }
+                });
+            }
+        }
     });
-    id
+    STRUCT_DERIVED.with(|t| t.borrow_mut().short_lived.clear());
+    DERIVED_FREED.fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Runtime functions the interpreter calls from native code (inverses, `⌾`, `⚇`).
+pub(crate) fn native_callbacks() -> impl Iterator<Item = B> {
+    [&INV_REG_FN, &INV_SWAP_FN]
+        .map(|m| *m.lock().unwrap_or_else(|e| e.into_inner()))
+        .into_iter()
+        .chain(crate::modifiers::rt_fallbacks())
+        .flatten()
 }
 
 /// Derived object by id, or None for an unknown id.
 pub fn try_get_derived(id: u64) -> Option<std::rc::Rc<Derived>> {
-    DERIVED_STORE.with(|s| s.borrow().get(id as usize).and_then(|d| d.clone()))
+    DERIVED_STORE.with(|s| s.borrow().objs.get(id as usize).and_then(|d| d.clone()))
 }
 
 pub fn get_derived(id: u64) -> std::rc::Rc<Derived> {
@@ -208,12 +266,18 @@ use std::sync::Mutex;
 // rayon, GPU and FFI calls are synchronous on the caller's thread). Every borrow
 // below is a single insert or get+Arc clone that runs no user code and cannot
 // panic, so catch_unwind (⎊) can never observe a live borrow.
-// ManuallyDrop: values are never freed today, so skip a teardown walk at exit.
+// ManuallyDrop: skip a teardown walk at exit.
+struct DerivedStore {
+    /// Indexed by id; slots this thread did not allocate stay None.
+    objs: Vec<Option<std::rc::Rc<Derived>>>,
+    /// Ids `free_derived` emptied, for this thread to use again.
+    free: Vec<u64>,
+}
+
 std::thread_local! {
-    // NOTE: indexed by the sequential id from next_derived_id (never freed, never reused);
-    // slots this thread did not allocate stay None.
-    static DERIVED_STORE: std::mem::ManuallyDrop<std::cell::RefCell<Vec<Option<std::rc::Rc<Derived>>>>> =
-        const { std::mem::ManuallyDrop::new(std::cell::RefCell::new(Vec::new())) };
+    static DERIVED_STORE: std::mem::ManuallyDrop<std::cell::RefCell<DerivedStore>> = const {
+        std::mem::ManuallyDrop::new(std::cell::RefCell::new(DerivedStore { objs: Vec::new(), free: Vec::new() }))
+    };
 }
 
 // Global inverse lookup functions, set by setInv callback during bootstrap.
@@ -240,7 +304,7 @@ pub fn register_rt1_init(f: fn()) {
 pub fn ensure_rt1() {
     if !RT1_STARTED.with(|s| s.replace(true))
         && let Some(f) = RT1_INIT.get() {
-            f();
+            crate::region::unrecorded(f);
         }
 }
 
@@ -470,16 +534,22 @@ fn native_inverse_swap(prim_idx: usize) -> Option<B> {
 
 // NOTE: Trains and modifier applications are hash-consed (#174). The VM builds a
 // fresh `F¨`, `F∘G` or `(F G H)` every time such an expression is evaluated, and
-// derived objects are never freed, so the self-hosted compiler alone left ~1200 of
-// them behind per `•BQN`/`Bqn::eval` call. Equal parts give the same object: a
-// Derived is immutable, its id is never reused, and function equality is
-// structural anyway. Only parts whose bits name the same value forever are keys:
-// numbers, characters and function/modifier ids (also never reused). An array or
+// a program's derived objects are never freed. Equal parts give the same object: a
+// Derived is immutable, and function equality is structural anyway. Only parts whose
+// bits name the same value as long as the object lives are keys: numbers, characters
+// and function/modifier ids (a freed id is reused, but only once every object made of
+// it is freed too: `region.rs`). An array or
 // namespace operand is not (a freed array's address can come back), so those
 // derived objects are built fresh as before.
 std::thread_local! {
-    static STRUCT_DERIVED: std::cell::RefCell<rbqn_core::arrstore::IdMap<u64>> =
-        std::cell::RefCell::new(rbqn_core::arrstore::IdMap::default());
+    static STRUCT_DERIVED: std::cell::RefCell<StructTables> = std::cell::RefCell::new(StructTables::default());
+}
+
+#[derive(Default)]
+struct StructTables {
+    kept: rbqn_core::arrstore::IdMap<u64>,
+    /// Objects of the open compile region, which `free_derived` empties.
+    short_lived: rbqn_core::arrstore::IdMap<u64>,
 }
 
 /// Entries kept before the hash-cons table starts over (objects stay valid; only
@@ -507,17 +577,27 @@ fn m_structural(kind: DerivedKind, f: B, g: B, h: B) -> u64 {
     let key = [tag, f.0, g.0, h.0].iter().fold(0x243F_6A88_85A3_08D3u64, |k, &p| {
         (k ^ p).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)
     });
-    let parts = (f.0, g.0, h.0);
-    if let Some(id) = STRUCT_DERIVED.with(|t| t.borrow().get(&key).copied())
-        && let Some(d) = try_get_derived(id)
-        && d.kind == kind
-        && (d.f.0, d.g.0, d.h.0) == parts
-    {
+    let same = |id: &u64| {
+        try_get_derived(*id).is_some_and(|d| d.kind == kind && [d.f.0, d.g.0, d.h.0] == [f.0, g.0, h.0])
+    };
+    let recording = crate::region::recording();
+    let found = STRUCT_DERIVED.with(|t| {
+        let t = t.borrow();
+        let short = || t.short_lived.get(&key).copied().filter(same);
+        t.kept.get(&key).copied().filter(same).or_else(|| if recording { short() } else { None })
+    });
+    if let Some(id) = found {
         return id;
     }
-    let id = store_derived(Derived { kind, f, g, h, bl: None, sc: None });
+    let d = Derived { kind, f, g, h, bl: None, sc: None };
+    // The compiler makes most of its trains of its own functions, so the next compile makes
+    // the same ones: those are kept. A part born in the open region goes with the region,
+    // and so does a train with a number, as numbers can come from the source text.
+    let short = recording && (crate::region::any_born([f, g, h]) || [f, g, h].iter().any(|b| b.is_f64() || b.is_c32()));
+    let id = if short { store_derived(d) } else { store_unrecorded(d) };
     STRUCT_DERIVED.with(|t| {
         let mut t = t.borrow_mut();
+        let t = if short { &mut t.short_lived } else { &mut t.kept };
         if t.len() >= STRUCT_DERIVED_MAX {
             t.clear();
         }
@@ -1767,7 +1847,8 @@ fn dispatch_sys_c1(idx: u32, x: B) -> B {
             for i in 0..arr.ia() {
                 let name_b = arr.get(i).unwrap_or(B::SENTINEL);
                 let name = b_to_string(name_b);
-                let val = sys_name_to_b(&name);
+                // Many of these are built once and cached.
+                let val = crate::region::unrecorded(|| sys_name_to_b(&name));
                 results.push(val);
             }
             crate::vm::b_vec_to_arr(results)
@@ -3574,35 +3655,27 @@ fn dispatch_sys_bqn_eval_in(src: &str, name: Option<&str>) -> B {
 
 /// Compile `src` with an explicit compiler and runtime array, then run it in a fresh scope.
 fn dispatch_sys_bqn_eval_with(compiler: B, runtime: Vec<B>, src: &str, name: Option<&str>) -> B {
-    let no_vars = crate::vm::tag_arr(rbqn_core::array::BqnArr::empty_harr());
-    let no_depths = crate::vm::tag_arr(rbqn_core::array::BqnArr::new_vec_i32(vec![]));
-    let (block, _, _) = sys_compile(compiler, &runtime, no_vars, no_depths, src, name);
+    let (block, _) = sys_compile(compiler, &runtime, &[], 0.0, src, name);
     let body = block.bodies[0].clone();
     let var_am = body.var_am;
     let root_scope = std::rc::Rc::new(crate::scope::Scope::new(body.clone(), None, var_am, &[]));
     crate::block::eval_fun_block(block, root_scope)
 }
 
-/// Run the BQN compiler on `src`. Returns the root block plus the compiler's
-/// `bodies` and `tokenInfo` (the REPL needs them to track variable names).
+/// Run the BQN compiler on `src`. Returns the root block plus the compiler's result
+/// (the REPL needs its `bodies` and `tokenInfo` to track variable names).
 fn sys_compile(
-    compiler: B, runtime: &[B], var_names: B, var_depths: B, src: &str, name: Option<&str>,
-) -> (Arc<Block>, B, B) {
+    compiler: B, runtime: &[B], var_names: &[String], depth: f64, src: &str, name: Option<&str>,
+) -> (Arc<Block>, rbqn_core::Val) {
     if compiler.q_n() || compiler.0 == B::SENTINEL.0 {
         rbqn_core::error::throw("•BQN: compiler not available");
     }
 
-    // Build compiler arguments (same as exec_string_inner in main.rs)
-    let rt_arr = crate::vm::tag_arr(rbqn_core::array::BqnArr::from_b_vec(runtime.to_vec()));
-    let sys_fn = m_sys_fn(100);
-    let comp_args = crate::vm::tag_arr(rbqn_core::array::BqnArr::from_b_vec(
-        vec![rt_arr, sys_fn, var_names, var_depths]
-    ));
+    // ⟨bc, objs, blocks, bodies, indices, tokenInfo⟩
+    let comp_result =
+        crate::vm::compile_call(compiler, runtime, var_names, depth, src, Some(name.unwrap_or("(•BQN)")));
 
-    // Call compiler: compiler(comp_args, src) → ⟨bc, objs, blocks, bodies, ...⟩
-    let comp_result = crate::vm::compile_call(compiler, comp_args, src, Some(name.unwrap_or("(•BQN)")));
-
-    let comp_arr = match crate::vm::get_arr(comp_result) {
+    let comp_arr = match crate::vm::get_arr(comp_result.b()) {
         Some(a) => a,
         None => rbqn_core::error::throw("•BQN: compiler did not return an array"),
     };
@@ -3633,14 +3706,18 @@ fn sys_compile(
         (0..bodies_arr.ia()).map(|i| bodies_arr.get(i).unwrap_or(B::SENTINEL)).collect()
     } else { vec![] };
 
-    let src_b2 = str_to_b(src);
+    // `compile_all` takes counts of its own.
+    let text = |s: &str| {
+        rbqn_core::tag_arr_owned(rbqn_core::array::BqnArr::new_vec_c32(s.chars().map(|c| c as u32).collect()))
+    };
+    let (src_b2, name_b) = (text(src), name.map(text));
 
     let block = rbqn_vm_compile_all(
         &bc, objs, &blocks, &bodies,
-        indices_b, token_info_b, src_b2,
-        name.map_or(B::SENTINEL, str_to_b),
+        indices_b, token_info_b, src_b2.b(),
+        name_b.as_ref().map_or(B::SENTINEL, |n| n.b()),
     );
-    (block, bodies_b, token_info_b)
+    (block, comp_result)
 }
 
 /// Wrapper to call rbqn_vm::compiler::compile_all from within derive.rs
@@ -3767,13 +3844,7 @@ fn rebqn_call(slot: usize, x: B) -> B {
     // Existing variables are passed to the compiler by name; depth -1 (loose) lets
     // them be redefined, depth 0 (strict) makes redefinition an error.
     let depth = if mode == 2 { -1.0 } else { 0.0 };
-    let names_b = if names.is_empty() {
-        crate::vm::tag_arr(rbqn_core::array::BqnArr::empty_harr())
-    } else {
-        crate::vm::b_vec_to_arr(names.iter().map(|n| str_to_b(n)).collect())
-    };
-    let depths_b = crate::vm::tag_arr(rbqn_core::array::BqnArr::new_vec_f64(vec![depth; names.len()]));
-    let (block, bodies_b, token_info_b) = sys_compile(compiler, &runtime, names_b, depths_b, &src, Some("(REPL)"));
+    let (block, compiled) = sys_compile(compiler, &runtime, &names, depth, &src, Some("(REPL)"));
 
     let body = block.bodies[0].clone();
     let var_am = body.var_am;
@@ -3785,8 +3856,9 @@ fn rebqn_call(slot: usize, x: B) -> B {
 
     // New variables take their names from the compiler's nameList via body 0's varIDs.
     let prev = names.len();
-    let name_list = repl_name_list(token_info_b);
-    let var_ids = repl_var_ids(bodies_b);
+    let part = |i| crate::vm::get_arr(compiled.b()).and_then(|a| a.get(i).ok()).unwrap_or(B::SENTINEL);
+    let name_list = repl_name_list(part(5));
+    let var_ids = repl_var_ids(part(3));
     for i in prev..var_am as usize {
         let name = match (&name_list, &var_ids) {
             (Some(nl), Some(ids)) if i < ids.len() && ids[i] < nl.len() => nl[ids[i]].clone(),

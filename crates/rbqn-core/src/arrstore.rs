@@ -150,6 +150,14 @@ pub fn key_freed(key: u64, freed: &[u64]) -> bool {
 
 fn queue_freed(addr: usize) {
     let mut q = FREED.lock().unwrap_or_else(|e| e.into_inner());
+    // A program that never touches the GPU never drains the queue. Addresses are reused, so
+    // dropping repeats bounds it by the arrays alive at once, not by the arrays freed (#174).
+    if q.len() == q.capacity() && q.len() >= 4096 {
+        q.sort_unstable();
+        q.dedup();
+        let n = q.len();
+        q.reserve(n);
+    }
     q.push(addr as u64);
     FREED_PENDING.store(true, Ordering::Release);
 }
@@ -226,6 +234,7 @@ fn tag_host(arr: BqnArr, flags: u64) -> B {
         "array allocation {addr:#x} is not 8-byte aligned or does not fit in 48 bits"
     );
     let b = tagu64(addr | flags, ARR_TAG);
+    region_born(addr);
     BIRTHS.with(|v| {
         if let Some(v) = v.borrow_mut().as_mut() {
             v.push(b.0);
@@ -292,6 +301,12 @@ impl Val {
         let b = self.0;
         std::mem::forget(self);
         b
+    }
+}
+
+impl std::fmt::Debug for Val {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Val({:?})", self.0)
     }
 }
 
@@ -386,6 +401,7 @@ impl Drop for Val {
                         panic!("double free of array handle {:#x}", host_ptr(self.0) as usize);
                     }
                     LIVE_ARRAYS.fetch_sub(1, Ordering::Relaxed);
+                    region_gone(host_ptr(self.0) as usize);
                     // The parked array never runs `BqnArr::drop`: release its element counts now.
                     let mut arc = arc;
                     if let Some(a) = Arc::get_mut(&mut arc) {
@@ -405,9 +421,160 @@ impl Drop for Val {
             if TRACK_FREES.load(Ordering::Relaxed) && Arc::strong_count(&arc) == 1 {
                 queue_freed(host_ptr(self.0) as usize);
             }
+            let addr = host_ptr(self.0) as usize;
             if let Some(arr) = Arc::into_inner(arc) {
+                // `into_inner` moved the array, so its Drop cannot name the allocation.
+                region_gone(addr);
                 LIVE_ARRAYS.fetch_sub(1, Ordering::Relaxed);
                 drop(arr);
+            }
+        }
+    }
+}
+
+// ============================================================
+// Regions (#174)
+// ============================================================
+
+/// Arrays born in one region and not freed yet, by allocation address.
+#[derive(Default)]
+struct Births {
+    live: IdMap<()>,
+    /// Something outside the interpreter (a lazy GPU tree) took an `Arc` of a host array
+    /// while the region was open, so a strong count above 1 may be a real owner.
+    arc_taken: bool,
+}
+
+impl Births {
+    /// With room for a compile (about 1200 arrays), so the table does not grow step by step.
+    fn sized() -> Births {
+        Births { live: IdMap::with_capacity_and_hasher(1700, Default::default()), arc_taken: false }
+    }
+}
+
+std::thread_local! {
+    static REGION_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Open regions, innermost last. `None` is a pause: births under it belong to nobody.
+    static REGIONS: std::cell::RefCell<Vec<Option<Births>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn region_born(addr: u64) {
+    if REGION_OPEN.get() {
+        REGIONS.with(|r| {
+            if let Some(Some(b)) = r.borrow_mut().last_mut() {
+                b.live.insert(addr, ());
+            }
+        });
+    }
+}
+
+/// The allocation at `addr` is about to be freed: a later array may reuse the address.
+#[inline]
+pub(crate) fn region_gone(addr: usize) {
+    // NOTE: try_with: an array can be dropped during thread teardown.
+    if REGION_OPEN.try_with(|o| o.get()).unwrap_or(false) {
+        let _ = REGIONS.try_with(|r| {
+            for b in r.borrow_mut().iter_mut().flatten() {
+                b.live.remove(&(addr as u64));
+            }
+        });
+    }
+}
+
+/// A holder outside the interpreter's handles keeps an `Arc` of a host array.
+pub fn region_arc_taken() {
+    if REGION_OPEN.get() {
+        REGIONS.with(|r| r.borrow_mut().iter_mut().flatten().for_each(|b| b.arc_taken = true));
+    }
+}
+
+/// Records the host arrays created on this thread while it is open (#174), so a caller
+/// that knows everything still reachable afterwards can free the rest, whatever counts
+/// were leaked on them. Dropping it without `finish` frees nothing.
+pub struct ArrRegion(std::marker::PhantomData<*const ()>);
+
+impl ArrRegion {
+    pub fn open() -> ArrRegion {
+        REGIONS.with(|r| r.borrow_mut().push(Some(Births::sized())));
+        REGION_OPEN.set(true);
+        ArrRegion(std::marker::PhantomData)
+    }
+
+    /// Births inside the returned guard's life belong to no region.
+    pub fn pause() -> ArrRegion {
+        REGIONS.with(|r| r.borrow_mut().push(None));
+        ArrRegion(std::marker::PhantomData)
+    }
+
+    /// Stop recording and return the arrays still allocated.
+    pub fn finish(self) -> RegionArrays {
+        let births = REGIONS.with(|r| r.borrow_mut().last_mut().and_then(Option::take)).unwrap_or_default();
+        RegionArrays(births) // `self` drops here and pops the (now empty) entry
+    }
+}
+
+impl Drop for ArrRegion {
+    fn drop(&mut self) {
+        let open = REGIONS.with(|r| {
+            let mut r = r.borrow_mut();
+            r.pop();
+            !r.is_empty()
+        });
+        REGION_OPEN.set(open);
+    }
+}
+
+/// The arrays born in a finished region that were not freed during it.
+pub struct RegionArrays(Births);
+
+impl RegionArrays {
+    /// True when host handle `b` was born in the region.
+    #[inline]
+    pub fn contains(&self, b: B) -> bool {
+        is_host_arr(b) && self.0.live.contains_key(&(b.0 & PTR_MASK))
+    }
+
+    /// Take `b` out: it survives. True when it was in.
+    pub fn keep(&mut self, b: B) -> bool {
+        is_host_arr(b) && self.0.live.remove(&(b.0 & PTR_MASK)).is_some()
+    }
+
+    /// Free every array left, including those whose counts were leaked.
+    ///
+    /// # Safety
+    /// No handle, `Val` or owning array that survives this call may name an array left in
+    /// `self`, and nothing but such dead handles may hold a count of one, except `Arc`s
+    /// announced through `region_arc_taken`.
+    pub unsafe fn free(self) {
+        let track = TRACK_FREES.load(Ordering::Relaxed);
+        for &addr in self.0.live.keys() {
+            let ptr = std::ptr::with_exposed_provenance::<BqnArr>(addr as usize);
+            // SAFETY: the array was born in the region and is still allocated (`region_gone`
+            // removes freed ones), so one leaked count is ours to adopt.
+            let mut arc = unsafe { Arc::from_raw(ptr) };
+            if Arc::strong_count(&arc) > 1 {
+                if self.0.arc_taken {
+                    std::mem::forget(arc); // possibly a real owner: stays leaked, as before
+                    continue;
+                }
+                while Arc::strong_count(&arc) > 1 {
+                    // SAFETY: the caller promises every other count was leaked by a dead
+                    // handle, so nobody releases or reads through it again.
+                    unsafe { Arc::decrement_strong_count(ptr) };
+                }
+            }
+            if let Some(a) = Arc::get_mut(&mut arc) {
+                // Dead elements are freed by this loop; a surviving one keeps the count.
+                a.disown();
+            }
+            LIVE_ARRAYS.fetch_sub(1, Ordering::Relaxed);
+            if track {
+                queue_freed(addr as usize);
+            }
+            if *QUARANTINE {
+                DEAD.lock().unwrap_or_else(|e| e.into_inner()).insert(addr as usize);
+                GRAVE.lock().unwrap_or_else(|e| e.into_inner()).push(arc);
             }
         }
     }
@@ -590,6 +757,54 @@ mod tests {
         BqnArr::from_b_vec((0..n).map(B::m_usz).collect())
     }
 
+    // #174: a region frees what it bore, leaked counts included, and nothing else.
+    #[test]
+    fn region_frees_leaked_births_only() {
+        let before = tag_arr(nums(2));
+        let region = ArrRegion::open();
+        let freed_early = tag_arr_owned(nums(3));
+        drop(freed_early);
+        let leaked = tag_arr(nums(4));
+        pin(leaked);
+        let nested = {
+            let mut a = BqnArr::from_b_vec(vec![leaked, before]);
+            pin(before);
+            a.seal_counted();
+            tag_arr(a)
+        };
+        let paused = {
+            let _p = ArrRegion::pause();
+            tag_arr(nums(5))
+        };
+        let kept = tag_arr(nums(6));
+        let mut dead = region.finish();
+        let after = tag_arr(nums(7));
+        assert!(!dead.contains(before) && !dead.contains(paused) && !dead.contains(after));
+        assert!(dead.contains(leaked) && dead.contains(nested) && dead.contains(kept));
+        assert!(dead.keep(kept) && !dead.keep(kept));
+        assert_eq!(dead.0.live.len(), 2);
+        // SAFETY: `leaked` and `nested` are not read again.
+        unsafe { dead.free() };
+        for (b, n) in [(before, 2), (paused, 5), (kept, 6), (after, 7)] {
+            assert_eq!(get_arr(b).unwrap().ia(), n);
+        }
+        if quarantine_enabled() {
+            assert!(std::panic::catch_unwind(|| get_arr(leaked)).is_err());
+        }
+    }
+
+    // A count taken by an outside owner is respected: the array stays readable through it.
+    #[test]
+    fn region_leaves_an_array_an_outside_arc_holds() {
+        let region = ArrRegion::open();
+        let b = tag_arr(nums(3));
+        let held = get_arr(b).unwrap();
+        region_arc_taken();
+        // SAFETY: `b` is not read again; `held` was announced.
+        unsafe { region.finish().free() };
+        assert_eq!(held.ia(), 3);
+    }
+
     #[test]
     fn handle_is_aligned_pointer_and_flags_survive() {
         let a = tag_arr(nums(3));
@@ -647,6 +862,17 @@ mod tests {
         assert_eq!(get_arr(w.b()).unwrap().shape, vec![5]);
         drop(a);
         drop(w); // last count: frees
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // needs malloc's address reuse
+    fn freed_queue_stays_bounded_when_nobody_drains_it() {
+        track_frees();
+        for i in 0..100_000 {
+            drop(tag_arr_owned(BqnArr::new_vec_f64(vec![f64::from(i)])));
+        }
+        let n = FREED.lock().unwrap().len();
+        assert!(n < 20_000, "{n} addresses queued");
     }
 
     #[test]

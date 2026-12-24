@@ -793,8 +793,10 @@ fn run_bc(t: &Tls, frame: &mut Frame, body: &Body, sc: std::rc::Rc<Scope>, bl: &
                 pop!();
             }
             Some(Op::ADDI) => {
+                // An array constant is owned by the program (`Comp::objs`), which the
+                // value may outlive: take a count (#174).
                 let v = read_u64!();
-                push!(B::from_u64(v));
+                stack.push(Slot::read(B::from_u64(v)));
             }
             Some(Op::ADDU) => {
                 let v = read_u64!();
@@ -802,7 +804,7 @@ fn run_bc(t: &Tls, frame: &mut Frame, body: &Body, sc: std::rc::Rc<Scope>, bl: &
             }
             Some(Op::PUSH) => {
                 let idx = read_u32!() as usize;
-                push!(bl.comp.objs[idx]);
+                stack.push(Slot::read(bl.comp.objs[idx].b()));
             }
 
             // --- Function calls ---
@@ -1369,7 +1371,7 @@ thread_local! {
 /// Called while unwinding: keep the first (innermost) frame whose block has source.
 fn record_error_site(bl: &Block, pc: usize) {
     let id = rbqn_core::error::throw_count();
-    if !get_arr(bl.comp.indices).is_some_and(|a| a.ia() >= 2) {
+    if !get_arr(bl.comp.indices.b()).is_some_and(|a| a.ia() >= 2) {
         return;
     }
     ERROR_SITE.with(|s| {
@@ -1416,13 +1418,20 @@ thread_local! {
     static COMPILE_SITE: std::cell::RefCell<Option<CompileSite>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Call the BQN compiler on `src`. A compiler error (`!⟨positions, message⟩`)
-/// keeps its positions so the report can show the offending line and carets.
-pub fn compile_call(compiler: B, args: B, src: &str, name: Option<&str>) -> B {
+/// Call the BQN compiler on `src` with the primitives of `runtime`. `vars` are the names
+/// of variables that exist already, at scope depth `depth` (REPL). Returns `⟨bytecode,
+/// objects, blocks, bodies, indices, tokenInfo⟩`; the caller owns that value, and nothing
+/// else the compiler created stays allocated (#174).
+/// A compiler error (`!⟨positions, message⟩`) keeps its positions so the report can show
+/// the offending line and carets.
+pub fn compile_call(
+    compiler: B, runtime: &[B], vars: &[String], depth: f64, src: &str, name: Option<&str>,
+) -> Val {
     let chars: Vec<char> = src.chars().collect();
-    let src_b = tag_arr(BqnArr::new_vec_c32(chars.iter().map(|&c| c as u32).collect()));
     rbqn_core::error::take_compile_error_pos();
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::derive::c2(compiler, args, src_b))) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::region::compile(compiler, runtime, vars, depth, &chars)
+    })) {
         Ok(r) => r,
         Err(payload) => {
             if let Some(pos) = rbqn_core::error::take_compile_error_pos()
@@ -1466,7 +1475,7 @@ pub fn take_error_site_lines(default_name: &str) -> Option<String> {
         return None;
     }
     let comp = &site.comp;
-    let ind = get_arr(comp.indices)?;
+    let ind = get_arr(comp.indices.b())?;
     let at = |k: usize| -> Option<usize> {
         let a = get_arr(ind.get(k).ok()?)?;
         let v = a.get(site.pc).ok()?.o2f();
@@ -1474,13 +1483,13 @@ pub fn take_error_site_lines(default_name: &str) -> Option<String> {
     };
     let (start, end) = (at(0)?, at(1)?);
     let src: Vec<char> = {
-        let a = get_arr(comp.src)?;
+        let a = get_arr(comp.src.b())?;
         (0..a.ia())
             .map(|i| a.get(i).ok().and_then(|b| b.o2c().ok()).and_then(char::from_u32).unwrap_or('?'))
             .collect()
     };
-    let name = match get_arr(comp.fullpath) {
-        Some(a) if a.ia() > 0 => crate::derive::b_to_string_pub(comp.fullpath),
+    let name = match get_arr(comp.fullpath.b()) {
+        Some(a) if a.ia() > 0 => crate::derive::b_to_string_pub(comp.fullpath.b()),
         _ => default_name.to_string(),
     };
     render_site(&src, start, end, &name)

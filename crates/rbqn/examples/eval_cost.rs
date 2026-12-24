@@ -3,7 +3,7 @@
 //!
 //! Reports wall time per call, heap bytes still allocated per call (a counting
 //! global allocator), host arrays still live per call (`live_arrays`), derived
-//! objects allocated per call, and process RSS before and after.
+//! objects created and still live per call, and process RSS before and after.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Instant;
@@ -56,23 +56,28 @@ fn main() {
     let boot = t0.elapsed();
     bqn.eval(&src).unwrap(); // warm up
     let (r0, h0) = (rss_bytes(), HEAP.load(Ordering::Relaxed));
-    let (a0, d0) = (rbqn_core::arrstore::live_arrays(), rbqn_vm::derive::derived_allocated());
+    let counts = || {
+        let live = [rbqn_core::arrstore::live_arrays() as f64, rbqn_vm::derive::derived_live() as f64];
+        (live[0], live[1], rbqn_vm::derive::derived_allocated() as f64)
+    };
+    let (a0, l0, d0) = counts();
     let t = Instant::now();
     for _ in 0..n {
         bqn.eval(&src).unwrap();
     }
     let dt = t.elapsed();
     let (r1, h1) = (rss_bytes(), HEAP.load(Ordering::Relaxed));
-    let (a1, d1) = (rbqn_core::arrstore::live_arrays(), rbqn_vm::derive::derived_allocated());
+    let (a1, l1, d1) = counts();
     let per = |x: f64| x / n as f64;
     println!(
         "boot {:.1} ms; {n} evals of {src:?}: {:.3} ms/call; heap +{:.1} KB/call; \
-         live arrays +{:.0}/call; derived +{:.0}/call; RSS {:.1} -> {:.1} MB",
+         live arrays +{:.0}/call; derived +{:.0}/call, live +{:.0}/call; RSS {:.1} -> {:.1} MB",
         boot.as_secs_f64() * 1e3,
         per(dt.as_secs_f64() * 1e3),
         per((h1 - h0) as f64 / 1e3),
-        per(a1 as f64 - a0 as f64),
-        per(d1 as f64 - d0 as f64),
+        per(a1 - a0),
+        per(d1 - d0),
+        per(l1 - l0),
         r0 as f64 / 1e6,
         r1 as f64 / 1e6,
     );
