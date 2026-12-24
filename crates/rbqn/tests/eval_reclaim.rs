@@ -39,7 +39,7 @@ fn eval_frees_what_the_compiler_built() {
     assert!(arrays <= 10 * 50 && derived <= 2 * 50, "block: kept {arrays} arrays, {derived} derived");
 
     // The program is gone when its result is read: constants leave with a count of their own.
-    let churn = || (0..5).for_each(|_| drop(b.eval("\"churn\"∾⟨1, \"x\"⟩").unwrap()));
+    let churn = || (0..5).for_each(|_| assert!(b.eval("\"churn\"∾⟨1, \"x\"⟩").is_ok()));
     let read_later = |src: &str, want: &str| {
         let v = b.eval(src).unwrap();
         churn();

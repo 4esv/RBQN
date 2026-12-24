@@ -583,8 +583,8 @@ fn m_structural(kind: DerivedKind, f: B, g: B, h: B) -> u64 {
     let recording = crate::region::recording();
     let found = STRUCT_DERIVED.with(|t| {
         let t = t.borrow();
-        let short = || t.short_lived.get(&key).copied().filter(&same);
-        t.kept.get(&key).copied().filter(&same).or_else(|| if recording { short() } else { None })
+        let short = || t.short_lived.get(&key).copied().filter(same);
+        t.kept.get(&key).copied().filter(same).or_else(|| if recording { short() } else { None })
     });
     if let Some(id) = found {
         return id;
