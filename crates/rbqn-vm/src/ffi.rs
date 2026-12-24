@@ -7,7 +7,7 @@
 // Every C value lives in a byte buffer laid out by `size_align`/`field_offsets`, so
 // numbers, arrays, structs and pointers share one write/read path.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock, Mutex};
 use rbqn_core::value::B;
 use rbqn_core::error::throw;
@@ -22,6 +22,10 @@ static FFI_SPECS: LazyLock<Mutex<Vec<Arc<FfiSpec>>>> =
 static PTR_OBJS: LazyLock<Mutex<Vec<PtrObj>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 /// Namespace value bits -> index into PTR_OBJS.
 static PTR_NS: LazyLock<Mutex<HashMap<u64, usize>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Buffers that `Write` stored a pointer to in C memory, and so never frees:
+/// address -> (content bytes, allocated bytes).
+static LEAKED: LazyLock<Mutex<BTreeMap<usize, (usize, usize)>>> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -140,9 +144,14 @@ fn size_align(t: &Ty) -> (usize, usize) {
     match t {
         Ty::Num(_, b) => { let n = (*b / 8) as usize; (n, n) }
         Ty::Any | Ty::Ptr(..) => (8, 8),
-        Ty::Arr(n, e) => { let (s, a) = size_align(&e.ty); (s * n, a) }
+        Ty::Arr(n, e) => { let (s, a) = size_align(&e.ty); (checked_size(s.checked_mul(*n)), a) }
         Ty::Struct(f) => { let (_, s, a) = field_offsets(f); (s, a) }
     }
+}
+
+/// A type no address space can hold is an error, so later size arithmetic can't wrap.
+fn checked_size(n: Option<usize>) -> usize {
+    n.filter(|&n| n < 1 << 48).unwrap_or_else(|| throw("•FFI: type is too large"))
 }
 
 fn field_offsets(fields: &[Conv]) -> (Vec<usize>, usize, usize) {
@@ -152,7 +161,7 @@ fn field_offsets(fields: &[Conv]) -> (Vec<usize>, usize, usize) {
         let (s, a) = size_align(&f.ty);
         off = off.div_ceil(a) * a;
         offs.push(off);
-        off += s;
+        off = checked_size(off.checked_add(s));
         al = al.max(a);
     }
     (offs, off.div_ceil(al) * al, al)
@@ -211,6 +220,9 @@ impl Buf {
         unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr() as *mut u8, len) }
     }
     fn ptr(&mut self) -> *mut u8 { self.0.as_mut_ptr() as *mut u8 }
+    fn addr(&self) -> usize { self.0.as_ptr() as usize }
+    /// Content bytes and allocated bytes.
+    fn sizes(&self) -> (usize, usize) { (self.1, self.0.len() * 8) }
 }
 
 const MAX_EXACT: f64 = 9007199254740992.0; // 2⋆53
@@ -392,7 +404,38 @@ impl Marsh {
     }
 }
 
-fn read(c: &Conv, buf: &[u8]) -> B {
+/// The part of memory a pointer object may be used on, as far as RBQN can know it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Mem {
+    /// C's memory: the program vouches for it.
+    C,
+    /// Inside a buffer RBQN keeps for good: only its content bytes may be touched.
+    Kept(usize, usize),
+    /// Inside the buffer of a list argument, which is freed when the call returns.
+    Freed,
+}
+
+fn mem_of(addr: usize, args: &[Buf]) -> Mem {
+    if args.iter().any(|b| (b.addr()..b.addr() + b.sizes().1).contains(&addr)) { return Mem::Freed; }
+    match lock(&LEAKED).range(..=addr).next_back() {
+        Some((&lo, &(len, alloc))) if addr < lo + alloc => Mem::Kept(lo, lo + len),
+        _ => Mem::C,
+    }
+}
+
+/// Reject the `len` bytes at `addr` if they leave a buffer RBQN knows or it is freed.
+fn check_mem(op: &str, addr: usize, len: usize, mem: Mem) {
+    match mem {
+        Mem::C => {}
+        Mem::Kept(lo, hi) => if addr < lo || addr + len > hi {
+            throw(format!("•FFI: {op} outside the {} bytes the pointer points into", hi - lo));
+        }
+        Mem::Freed => throw(format!("•FFI: {op} on a pointer into a list argument, which is freed when its call returns")),
+    }
+}
+
+/// `args` are the buffers of the call `buf` is a result of; empty for `Read`.
+fn read(c: &Conv, buf: &[u8], args: &[Buf]) -> B {
     if let Some(bq) = c.bqn {
         match &c.ty {
             Ty::Num(..) | Ty::Struct(_) | Ty::Arr(..) => return bytes_to_list(bq, buf),
@@ -403,10 +446,10 @@ fn read(c: &Conv, buf: &[u8]) -> B {
                 check_addr("string read", addr, 0);
                 let w = size_of(e);
                 let mut n = 0usize;
-                // SAFETY: NOT sound for arbitrary input, by design of •FFI: `addr` is a raw
-                // address the BQN program obtained from C (a pointer result) and the scan
-                // reads until a zero element, as C code would for a C string. Validity is
-                // the caller's contract, same as CBQN's •FFI; see #128.
+                // SAFETY: the •FFI contract (README, `•FFI`), which only the BQN program can
+                // keep: a result declared `*:c8` or the like points to readable elements up
+                // to and including a zero one, as a C string does. `check_addr` rejected
+                // what can't be valid; a wrong declaration is still undefined behaviour.
                 unsafe {
                     while (0..w).any(|i| *((addr + n * w + i) as *const u8) != 0) { n += 1; }
                     return bytes_to_list(bq, std::slice::from_raw_parts(addr as *const u8, n * w));
@@ -422,15 +465,15 @@ fn read(c: &Conv, buf: &[u8]) -> B {
             let addr = u64::from_le_bytes(buf[..8].try_into().unwrap()) as usize;
             let elem = elem.as_deref().map(|t| Conv { ty: t.clone(), bqn: None });
             let stride = elem.as_ref().map_or(0, |e| size_of(&e.ty));
-            make_ptr_obj(PtrObj { addr, elem, stride })
+            make_ptr_obj(PtrObj { addr, elem, stride, mem: mem_of(addr, args) })
         }
         Ty::Arr(n, e) => {
             let es = size_of(&e.ty);
-            mk_list((0..*n).map(|i| read(e, &buf[i * es..(i + 1) * es])).collect())
+            mk_list((0..*n).map(|i| read(e, &buf[i * es..(i + 1) * es], args)).collect())
         }
         Ty::Struct(fs) => {
             let (offs, _, _) = field_offsets(fs);
-            mk_list(fs.iter().zip(offs).map(|(f, o)| read(f, &buf[o..o + size_of(&f.ty)])).collect())
+            mk_list(fs.iter().zip(offs).map(|(f, o)| read(f, &buf[o..o + size_of(&f.ty)], args)).collect())
         }
     }
 }
@@ -442,6 +485,7 @@ struct PtrObj {
     addr: usize,
     elem: Option<Conv>,
     stride: usize,
+    mem: Mem,
 }
 
 fn make_ptr_obj(p: PtrObj) -> B {
@@ -484,10 +528,13 @@ fn check_addr(op: &str, addr: usize, len: usize) -> usize {
     addr
 }
 
-/// The address `off` strides from `p`. A null `p` is an error at any offset.
+/// The address `off` strides from `p`. A null `p` is an error at any offset, and so is
+/// leaving a buffer RBQN knows.
 fn target_addr(op: &str, p: &PtrObj, off: i64, len: usize) -> usize {
     check_addr(op, p.addr, 0);
-    check_addr(op, offset_addr(p, off), len)
+    let addr = check_addr(op, offset_addr(p, off), len);
+    check_mem(op, addr, len, p.mem);
+    addr
 }
 
 /// Pointer-object methods: 0 Read, 1 Write, 2 Add, 3 Sub, 4 Cast, 5 Field.
@@ -500,12 +547,13 @@ pub fn ptr_call(id: usize, op: u8, w: Option<B>, x: B) -> B {
         0 => {
             let e = typed("Read");
             let addr = target_addr("Read", &p, int_arg(x, "offset"), size_of(&e.ty));
-            // SAFETY: NOT sound for arbitrary input, by design of •FFI: `addr` is the pointer
-            // object's address plus a BQN-supplied offset, checked only for null and for
-            // leaving the address space. The caller must ensure
-            // size_of(elem) readable bytes there (as in CBQN's •FFI); see #128.
+            // SAFETY: the •FFI contract (README, `•FFI`), which only the BQN program can
+            // keep: size_of(elem) initialised bytes are readable at `addr`. `target_addr`
+            // proves it for buffers RBQN keeps and rejects null and freed ones; for C's
+            // memory a wrong type or offset is still undefined behaviour. u8 has alignment
+            // 1, the size is below 2^48, and `read` copies out before anything can write.
             let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, size_of(&e.ty)) };
-            read(&e, bytes)
+            read(&e, bytes, &[])
         }
         1 => {
             let e = typed("Write");
@@ -515,11 +563,12 @@ pub fn ptr_call(id: usize, op: u8, w: Option<B>, x: B) -> B {
             let mut tmp = vec![0u8; size_of(&e.ty)];
             m.write(&e, x, &mut tmp);
             // NOTE: pointers written into C memory must outlive this call, so leak their buffers.
+            lock(&LEAKED).extend(m.keep.iter().map(|b| (b.addr(), b.sizes())));
             std::mem::forget(m);
-            // SAFETY: `tmp` is a live local Vec of tmp.len() bytes. The destination `addr` is
-            // NOT checked beyond `target_addr`: the BQN caller must ensure tmp.len() writable bytes there that
-            // do not overlap `tmp` (a fresh heap allocation, so overlap is impossible for
-            // honest addresses), as in CBQN's •FFI; see #128.
+            // SAFETY: `tmp` is a live local Vec of tmp.len() bytes, freshly allocated, so no
+            // valid destination overlaps it. That tmp.len() bytes are writable at `addr` is
+            // the •FFI contract (README, `•FFI`), as for Read above: checked for buffers
+            // RBQN keeps, null and freed ones, left to the BQN program for C's memory.
             unsafe { std::ptr::copy_nonoverlapping(tmp.as_ptr(), addr as *mut u8, tmp.len()); }
             x
         }
@@ -545,11 +594,11 @@ pub fn ptr_call(id: usize, op: u8, w: Option<B>, x: B) -> B {
         4 => {
             let s = b_to_rust_string(x);
             if s.is_empty() {
-                make_ptr_obj(PtrObj { addr: p.addr, elem: None, stride: 0 })
+                make_ptr_obj(PtrObj { elem: None, stride: 0, ..p })
             } else {
                 let c = parse_conv(&s, false);
                 let stride = size_of(&c.ty);
-                make_ptr_obj(PtrObj { addr: p.addr, elem: Some(c), stride })
+                make_ptr_obj(PtrObj { elem: Some(c), stride, ..p })
             }
         }
         _ => {
@@ -565,7 +614,7 @@ pub fn ptr_call(id: usize, op: u8, w: Option<B>, x: B) -> B {
             };
             if n < 0 || n as usize >= fields.len() { throw("•FFI: Field index out of range"); }
             let i = n as usize;
-            make_ptr_obj(PtrObj { addr: p.addr.wrapping_add(offs[i]), elem: Some(fields[i].clone()), stride: p.stride })
+            make_ptr_obj(PtrObj { addr: p.addr.wrapping_add(offs[i]), elem: Some(fields[i].clone()), ..p })
         }
     }
 }
@@ -761,8 +810,9 @@ pub fn ffi_call(spec_id: usize, w: Option<B>, x: B) -> B {
     // FFI_LIBS (see ffi_load). The Cif was built from the same spec as `ptrs`/`ret`:
     // `ptrs` holds one pointer per argument to a Buf of size_of(arg type) bytes, 8-byte
     // aligned, and `ret` is >= max(size_of(ret), 16) bytes (libffi's minimum), all
-    // alive across the call. That the C function really has the declared signature is
-    // the BQN caller's contract (as in CBQN's •FFI); see #128.
+    // alive across the call. That the C function really has the declared signature, and
+    // stays inside the pointers it is given, is the •FFI contract (README, `•FFI`): a
+    // symbol carries no type to check against.
     unsafe {
         let f: unsafe extern "C" fn() = std::mem::transmute(spec.func);
         libffi::raw::ffi_call(cif.as_raw_ptr(), Some(f), ret.ptr() as *mut _, ptrs.as_mut_ptr());
@@ -771,7 +821,7 @@ pub fn ffi_call(spec_id: usize, w: Option<B>, x: B) -> B {
     let mut parts = Vec::new();
     if let Some(rc) = &spec.ret {
         let rsz = size_of(&rc.ty);
-        parts.push(read(rc, &ret.bytes()[..rsz]));
+        parts.push(read(rc, &ret.bytes()[..rsz], &m.keep));
     }
     let n_ret = parts.len();
     for mp in &m.muts {
@@ -787,7 +837,7 @@ pub fn ffi_call(spec_id: usize, w: Option<B>, x: B) -> B {
                 let raw = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u8, mp.len * es) };
                 match mp.bqn {
                     Some(bq) => bytes_to_list(bq, raw),
-                    None => mk_list((0..mp.len).map(|i| read(&mp.elem, &raw[i * es..(i + 1) * es])).collect()),
+                    None => mk_list((0..mp.len).map(|i| read(&mp.elem, &raw[i * es..(i + 1) * es], &m.keep)).collect()),
                 }
             }
         });
