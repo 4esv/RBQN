@@ -174,6 +174,10 @@ impl Bqn {
     /// Evaluate BQN source and return the value of its last expression.
     /// Nothing is printed.
     ///
+    /// Run only source you trust. `src` can read and write files and call C through `•FFI`,
+    /// which believes the addresses and signatures it is given: a wrong one is undefined
+    /// behaviour in the whole process, as in C. Null pointers are checked and give an error.
+    ///
     /// ```
     /// let bqn = rbqn::Bqn::new().unwrap();
     /// assert_eq!(bqn.eval("1+1").unwrap().to_f64(), Some(2.0));
