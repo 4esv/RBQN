@@ -772,14 +772,14 @@ fn run_bc(t: &Tls, frame: &mut Frame, body: &Body, sc: std::rc::Rc<Scope>, bl: &
                 pop!();
             }
             Some(Op::ADDI) => {
-                let v = read_u64!();
-                push!(B::from_u64(v));
-            }
-            Some(Op::ADDU) => {
                 // An array constant is owned by the program (`Comp::objs`), which the
                 // value may outlive: take a count (#174).
                 let v = read_u64!();
                 stack.push(Slot::read(B::from_u64(v)));
+            }
+            Some(Op::ADDU) => {
+                let v = read_u64!();
+                push!(B::from_u64(v));
             }
             Some(Op::PUSH) => {
                 let idx = read_u32!() as usize;

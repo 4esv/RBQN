@@ -395,7 +395,9 @@ fn compile_block(
                     Some(Op::PUSH) => {
                         let obj_idx = bc[c + 1] as usize;
                         let obj = comp.objs[obj_idx].b();
-                        new_bc.push(if obj.is_val() { Op::ADDI as i32 } else { Op::ADDU as i32 });
+                        // ADDI counts the constant, ADDU does not need to.
+                        let counted = rbqn_core::arrstore::is_owned_kind(obj);
+                        new_bc.push(if counted { Op::ADDI as i32 } else { Op::ADDU as i32 });
                         new_bc.push(obj.0 as i32);
                         new_bc.push((obj.0 >> 32) as i32);
                     }
