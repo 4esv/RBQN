@@ -37,28 +37,50 @@ pub fn exec_block_slot(bl: &Block, body: &Arc<Body>, psc: std::rc::Rc<Scope>, ar
     })
 }
 
-/// Fill `pscs` with the scope chain starting at `sc`, up to `max_psc` entries.
-///
-/// # Safety
-/// The caller keeps the `Rc` behind `sc` alive, and takes no `&mut` to a scope of the
-/// chain, for as long as it reads the entries of `pscs` (each scope keeps its parent
-/// alive). Clearing or refilling `pscs` ends that.
-unsafe fn build_pscs(pscs: &mut Vec<ScRef>, sc: &std::rc::Rc<Scope>, max_psc: u16) {
-    pscs.clear();
-    if max_psc > 0 {
-        let mut cur: &Scope = sc;
-        // SAFETY: the caller's promise covers `sc`.
-        pscs.push(unsafe { ScRef::new(sc) });
-        for _ in 1..max_psc {
-            match &cur.psc {
-                Some(p) => {
-                    // SAFETY: `p` is an ancestor of `sc`, which holds an Rc to it.
-                    pscs.push(unsafe { ScRef::new(p) });
-                    cur = p;
-                }
-                None => break,
+/// Scope-chain entries kept on the native stack; only blocks nested deeper than this
+/// allocate for their chain.
+const INLINE_PSCS: usize = 8;
+
+fn scopes_from(sc: ScRef, max: usize) -> impl Iterator<Item = ScRef> {
+    std::iter::successors(Some(sc), |s| s.psc.as_ref()).take(max)
+}
+
+#[cold]
+#[inline(never)]
+fn deep_scopes(sc: ScRef, max: usize) -> Vec<ScRef> {
+    let mut v = Vec::with_capacity(max);
+    v.extend(scopes_from(sc, max));
+    v
+}
+
+/// The scopes a running body can name, indexed by depth. Borrows from the `Rc` it was
+/// built on, so that scope can't be released, reset or replaced while the chain is used.
+struct Chain<'a> {
+    inline: [ScRef<'a>; INLINE_PSCS],
+    len: usize,
+    deep: Vec<ScRef<'a>>,
+}
+
+impl<'a> Chain<'a> {
+    /// The chain starting at `sc`, up to `max_psc` entries.
+    #[inline(always)]
+    fn new(sc: ScRef<'a>, max_psc: u16) -> Chain<'a> {
+        let max = max_psc as usize;
+        let mut c = Chain { inline: [sc; INLINE_PSCS], len: 0, deep: Vec::new() };
+        if max <= INLINE_PSCS {
+            for (slot, s) in c.inline.iter_mut().zip(scopes_from(sc, max)) {
+                *slot = s;
+                c.len += 1;
             }
+        } else {
+            c.deep = deep_scopes(sc, max);
         }
+        c
+    }
+
+    #[inline(always)]
+    fn scopes(&self) -> &[ScRef<'a>] {
+        if self.deep.is_empty() { &self.inline[..self.len] } else { &self.deep }
     }
 }
 
@@ -320,14 +342,13 @@ impl Slot {
     }
 }
 
-/// One block evaluation's pooled buffers plus the depth count. Nesting depth is
+/// One block evaluation's pooled operand stack plus the depth count. Nesting depth is
 /// bounded only by the native stack: `stack::guard` in `enter` throws
 /// "Stack overflow" before the interpreter thread's stack runs out. Entering takes
-/// both vectors from the thread-local pool and bumps the depth in a single TLS
-/// access; Drop (also on unwinding from a BQN error) returns them in one more.
+/// the vector from the thread-local pool and bumps the depth in a single TLS
+/// access; Drop (also on unwinding from a BQN error) returns it in one more.
 struct Frame {
     stack: Vec<Slot>,
-    pscs: Vec<ScRef>,
     /// The thread's TLS block, looked up once by the caller of `eval_bc_in`.
     t: *const Tls,
     /// Start pc of the instruction being run, for error-site capture on unwind.
@@ -337,16 +358,15 @@ struct Frame {
 
 impl Frame {
     #[inline]
-    fn enter(t: &Tls, max_stack: usize, max_psc: usize) -> Frame {
+    fn enter(t: &Tls, max_stack: usize) -> Frame {
         rbqn_core::stack::guard();
         t.depth.set(t.depth.get() + 1);
         // SAFETY: `t` is this thread's TLS block, and `Tls` is !Sync (UnsafeCell), so the
         // pool is only reachable from this thread. The exclusive borrow lasts for this
         // one `pop()`, which runs no user code, so no other reference to the pool is live.
-        let (mut stack, mut pscs) = unsafe { (*t.frames.get()).pop() }.unwrap_or_default();
+        let mut stack = unsafe { (*t.frames.get()).pop() }.unwrap_or_default();
         stack.reserve(max_stack);
-        pscs.reserve(max_psc);
-        Frame { stack, pscs, t, pc: 0, bl: std::ptr::null() }
+        Frame { stack, t, pc: 0, bl: std::ptr::null() }
     }
 }
 
@@ -362,7 +382,6 @@ impl Drop for Frame {
             record_error_site(unsafe { &*self.bl }, self.pc);
         }
         let mut stack = std::mem::take(&mut self.stack);
-        let mut pscs = std::mem::take(&mut self.pscs);
         if unwinding {
             // WARNING: unwinding from an error: leak what is left instead of freeing
             // (#160 point 5); nothing may read it, but nothing proves that here.
@@ -372,7 +391,6 @@ impl Drop for Frame {
         }
         // Dropping an `Owned` slot frees its array (a temporary nobody consumed).
         stack.clear();
-        pscs.clear();
         // SAFETY: `self.t` came from the `&Tls` handed to `Frame::enter` by the owner of
         // this Frame, on this same thread (Frame holds a raw pointer, so it is !Send).
         // The TLS block is ManuallyDrop and never torn down, so it outlives the Frame.
@@ -383,18 +401,17 @@ impl Drop for Frame {
         // the pool, so it is the sole live reference to it.
         let p = unsafe { &mut *t.frames.get() };
         if p.len() < 1024 && stack.capacity() <= 4096 {
-            p.push((stack, pscs));
+            p.push(stack);
         }
     }
 }
 
 /// Switch `current_sc` to `next_body` for a header/predicate retry, carrying the
-/// first `arg_count` vars over. When the scope is not shared (no closure,
-/// namespace or pscs entry holds it) it is reset in place; otherwise a fresh
+/// first `arg_count` vars over. When the scope is not shared (no closure
+/// or namespace holds it) it is reset in place; otherwise a fresh
 /// Scope is built so captured scopes keep the failed body's variables.
 fn retry_scope(
     current_sc: &mut std::rc::Rc<Scope>,
-    pscs: &mut Vec<ScRef>,
     next_body: &Arc<Body>,
     arg_count: usize,
 ) {
@@ -407,8 +424,6 @@ fn retry_scope(
     }
     let args = &args[..arg_count.min(8)];
     let var_am = next_body.var_am.max(args.len() as u16);
-    // pscs holds clones of current_sc; drop them so the uniqueness check is meaningful
-    pscs.clear();
     if current_sc.psc.is_some()
         && let Some(s) = std::rc::Rc::get_mut(current_sc)
         && s.ext.is_none()
@@ -558,7 +573,7 @@ fn stored_at(sc: &Scope, x: B, own: bool) -> Slot {
 #[inline(always)]
 fn stored(pscs: &[ScRef], target: B, x: B, own: bool) -> Slot {
     if own && target.is_var() {
-        stored_at(&pscs[target.v_depth() as usize], x, own)
+        stored_at(pscs[target.v_depth() as usize], x, own)
     } else {
         Slot::Borrowed(x)
     }
@@ -568,7 +583,7 @@ fn stored(pscs: &[ScRef], target: B, x: B, own: bool) -> Slot {
 fn dfnd(kind: u8, bl: &Block, bl_idx: usize, pscs: &[ScRef], current_sc: &std::rc::Rc<Scope>) -> B {
     if bl_idx < bl.blocks.len() {
         let child_bl = bl.blocks[bl_idx].clone();
-        let psc = if !pscs.is_empty() { pscs[0].to_rc() } else { current_sc.clone() };
+        let psc = if !pscs.is_empty() { std::rc::Rc::clone(pscs[0]) } else { current_sc.clone() };
         match kind {
             0 => eval_fun_block(child_bl, psc),
             1 => m_md1_block(child_bl, psc),
@@ -606,31 +621,25 @@ fn pick_idx(current_sc: &std::rc::Rc<Scope>, mono_idx: usize, dy_idx: usize) -> 
     if is_dyadic { dy_idx } else { mono_idx }
 }
 
-/// Header/predicate retry: switch to body `next_idx`, return its bytecode offset.
-///
-/// # Safety
-/// As for `build_pscs`, with the scope this leaves in `current_sc`.
+/// Header/predicate retry: switch `current_sc` to body `next_idx` and return that body.
 #[inline(never)]
-unsafe fn retry_to(
-    bl: &Block,
+fn retry_to<'b>(
+    bl: &'b Block,
     next_idx: usize,
     no_match: &str,
     current_sc: &mut std::rc::Rc<Scope>,
-    pscs: &mut Vec<ScRef>,
     stack: &mut Vec<Slot>,
-) -> usize {
-    let next_body = bl.bodies[next_idx].clone();
+) -> &'b Body {
+    let next_body = &bl.bodies[next_idx];
     if !next_body.exists {
         rbqn_core::error::throw(no_match);
     }
     // NOTE: Preserve original args when retrying; needed for modifier blocks
     // where 𝕣 (var[0]) and 𝔽 (operand) must be available in the next body.
     let arg_count = crate::block::arg_count(bl.ty, bl.imm) as usize;
-    retry_scope(current_sc, pscs, &next_body, arg_count);
-    // SAFETY: the caller keeps `current_sc`; the old entries are gone.
-    unsafe { build_pscs(pscs, current_sc, next_body.max_psc) };
+    retry_scope(current_sc, next_body, arg_count);
     stack.clear();
-    next_body.bc_offset
+    next_body
 }
 
 #[inline(never)]
@@ -669,7 +678,7 @@ fn ret_d(body: &Body, stack: &mut Vec<Slot>, pscs: &[ScRef], current_sc: &std::r
         }
         return Slot::Borrowed(store_ns(NS {
             desc: ns_desc.clone(),
-            sc: if !pscs.is_empty() { pscs[0].to_rc() } else { current_sc.clone() },
+            sc: if !pscs.is_empty() { std::rc::Rc::clone(pscs[0]) } else { current_sc.clone() },
         }));
     }
     // NOTE: RETD is the immediate-block / header-less return; keep it leaking.
@@ -683,7 +692,7 @@ pub fn eval_bc(body: &Body, sc: std::rc::Rc<Scope>, bl: &Block) -> B {
 
 #[inline]
 fn eval_bc_in(t: &Tls, body: &Body, sc: std::rc::Rc<Scope>, bl: &Block) -> Slot {
-    let mut frame = Frame::enter(t, body.max_stack as usize, body.max_psc as usize);
+    let mut frame = Frame::enter(t, body.max_stack as usize);
     run_bc(t, &mut frame, body, sc, bl)
 }
 
@@ -701,7 +710,7 @@ pub fn exec_block_each(
 ) {
     let var_am = body.var_am.max(3);
     TLS.with(|t| {
-        let mut frame = Frame::enter(t, body.max_stack as usize, body.max_psc as usize);
+        let mut frame = Frame::enter(t, body.max_stack as usize);
         for x in elems {
             let sc = Scope::new_rc_in(t, body, psc.clone(), var_am, &[f, x, B::SENTINEL]);
             out.push(counted(run_bc(t, &mut frame, body, sc, bl)));
@@ -714,15 +723,12 @@ pub fn exec_block_each(
 fn run_bc(t: &Tls, frame: &mut Frame, body: &Body, sc: std::rc::Rc<Scope>, bl: &Block) -> Slot {
     frame.bl = bl;
     let stack = &mut frame.stack;
-    let pscs = &mut frame.pscs;
     stack.clear();
     let bc: &[i32] = &bl.bc;
     let mut pc = body.bc_offset;
     let mut current_sc = sc;
-    // SAFETY: `current_sc` is this function's own Rc. It is replaced only by `retry_to`,
-    // which refills `pscs`, and given up only on return, after the last read of `pscs`;
-    // the next `run_bc` on this frame refills it before reading.
-    unsafe { build_pscs(pscs, &current_sc, body.max_psc) };
+    let mut chain = Chain::new(&current_sc, body.max_psc);
+    let mut pscs = chain.scopes();
 
     // NOTE: `pop!` hands out the slot; `popb!` leaks it into a plain `B` (what every
     // instruction that stores or keeps the value does: #160 point 4). Only the call
@@ -731,13 +737,6 @@ fn run_bc(t: &Tls, frame: &mut Frame, body: &Body, sc: std::rc::Rc<Scope>, bl: &
         () => {
             stack.pop().unwrap_or_else(|| pop_underflow())
         };
-    }
-    macro_rules! retry {
-        ($idx:expr, $no_match:literal) => {{
-            // SAFETY: `current_sc` stays this function's own Rc, see `build_pscs` above.
-            pc = unsafe { retry_to(bl, $idx, $no_match, &mut current_sc, pscs, stack) };
-            continue;
-        }};
     }
     macro_rules! popb {
         () => {
@@ -767,6 +766,17 @@ fn run_bc(t: &Tls, frame: &mut Frame, body: &Body, sc: std::rc::Rc<Scope>, bl: &
             let hi = bc[pc + 1] as u32;
             pc += 2;
             (lo as u64) | ((hi as u64) << 32)
+        }};
+    }
+
+    // NOTE: the old chain is not used again, so its borrow of `current_sc` has ended here.
+    macro_rules! retry {
+        ($idx:expr, $no_match:expr) => {{
+            let next_body = retry_to(bl, $idx, $no_match, &mut current_sc, stack);
+            pc = next_body.bc_offset;
+            chain = Chain::new(&current_sc, next_body.max_psc);
+            pscs = chain.scopes();
+            continue;
         }};
     }
 
@@ -1047,7 +1057,7 @@ fn run_bc(t: &Tls, frame: &mut Frame, body: &Body, sc: std::rc::Rc<Scope>, bl: &
                 let (d, p) = unpack_var_ref(packed);
                 let (x, own) = take_store(pop!());
                 pscs[d].var_set(p, x);
-                stack.push(stored_at(&pscs[d], x, own));
+                stack.push(stored_at(pscs[d], x, own));
             }
             Some(Op::SETUi) => {
                 let packed = read_u64!();
@@ -1058,7 +1068,7 @@ fn run_bc(t: &Tls, frame: &mut Frame, body: &Body, sc: std::rc::Rc<Scope>, bl: &
                     crate::scope::v_tag_error_pub(prev, true);
                 }
                 pscs[d].var_set(p, x);
-                stack.push(stored_at(&pscs[d], x, own));
+                stack.push(stored_at(pscs[d], x, own));
             }
             Some(Op::SETMi) => {
                 let packed = read_u64!();
@@ -1506,18 +1516,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chain_lists_scopes_inline_and_deep() {
+        let mut scopes = vec![std::rc::Rc::new(Scope::new(Arc::new(Body::new(0, 0, 4, 2)), None, 0, &[]))];
+        for i in 1..=INLINE_PSCS as u16 + 2 {
+            let body = Arc::new(Body::new(i, 0, 4, 2));
+            let parent = scopes[i as usize - 1].clone();
+            scopes.push(std::rc::Rc::new(Scope::new(body, Some(parent), i, &[])));
+        }
+        let all = scopes.len();
+        for max in [0, 1, INLINE_PSCS, INLINE_PSCS + 1, all, all + 5] {
+            let chain = Chain::new(&scopes[all - 1], max as u16);
+            let got: Vec<u16> = chain.scopes().iter().map(|s| s.var_am).collect();
+            let want: Vec<u16> = (0..all as u16).rev().take(max).collect();
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
     fn frame_pool_reuses_buffers_and_tracks_depth() {
         TLS.with(|t| {
             let d0 = t.depth.get();
             {
-                let mut f = Frame::enter(t, 8, 2);
+                let mut f = Frame::enter(t, 8);
                 assert_eq!(t.depth.get(), d0 + 1);
                 f.stack.push(Slot::Borrowed(B::SENTINEL));
             }
             assert_eq!(t.depth.get(), d0);
             // SAFETY: test thread owns its TLS pool; no other reference is live.
             assert!(!unsafe { (*t.frames.get()).is_empty() });
-            let f = Frame::enter(t, 8, 2);
+            let f = Frame::enter(t, 8);
             assert!(f.stack.is_empty(), "recycled stack is cleared");
             drop(f);
             assert_eq!(t.depth.get(), d0);
