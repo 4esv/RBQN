@@ -244,6 +244,20 @@ fn pointer_errors() {
 }
 
 #[test]
+fn accesses_outside_known_buffers_error() {
+    // A pointer into a list argument, used after the call.
+    let e = eval_err("f←\"@\" •FFI \"*i32\"‿\"memset\"‿\"*i32\"‿\"i32\"‿\"u64\" ⋄ (F ⟨1‿2‿3, 0, 4⟩).Read 1");
+    assert!(e.contains("freed when its call returns"), "{e}");
+    // A list that `Write` stored: its elements are readable, nothing around them is.
+    let kept = "m←\"@\" •FFI \"*\"‿\"malloc\"‿\"u64\" ⋄ p←(M ⟨16⟩).Cast \"*i32\" ⋄ p.Write 1‿2‿3 ⋄ q←p.Read 0 ⋄ ";
+    assert_eq!(eval(&format!("{kept}q.Read¨ ↕3")), "⟨ 1 2 3 ⟩");
+    for access in ["q.Read ¯1", "q.Read 3", "(q.Add 2).Write˜ 1", "(q.Cast \"[4]i32\").Read 0"] {
+        assert!(eval_err(&format!("{kept}{access}")).contains("outside the 12 bytes"), "{access}");
+    }
+    assert!(eval_err(&format!("{kept}q.Cast \"[9223372036854775807]i32\"")).contains("too large"));
+}
+
+#[test]
 fn bad_specs_error() {
     need_cc!();
     for (spec, needle) in [
