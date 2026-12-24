@@ -1,3 +1,11 @@
+# Multicore and GPU tables (#81, #82): CBQN, rbqn -t 1, rbqn on every core, rbqn on the GPU.
+# CBQN_BIN=/path/to/BQN (default ~/Code/forks/CBQN/BQN); needs an idle machine and about 5 GB of memory.
+# To update the README: save the output under bench/wow/results/, then run bench/wow/readme_tables.py on it.
+.PHONY: wow
+wow:
+	cargo build --release
+	bench/wow/run.sh
+
 # No GPU CI runner exists; run the GPU correctness corpus locally (#13).
 # CBQN_BIN=/path/to/BQN adds the CBQN leg.
 .PHONY: gpu-corpus

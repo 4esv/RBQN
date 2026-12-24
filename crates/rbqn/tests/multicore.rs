@@ -35,6 +35,17 @@ fn dyadic_matches_serial_and_oracle() {
 }
 
 #[test]
+fn integer_add_sub_native_width() {
+    // Below 2^16 the lazy graph declines and rbqn-prim adds in i32 blocks: every pair of
+    // widths, and a wrap in the last block only (either sign), must match `¨`.
+    let code = "n←5003 ⋄ c←n⥊3‿¯100‿7 ⋄ s←n⥊300‿¯9‿1000 ⋄ i←n⥊100000‿¯4 ⋄ b←n⥊0‿1 \
+        ⋄ hi←2147483647⌾(¯1⊸⊑) c ⋄ lo←¯2147483648⌾(¯1⊸⊑) c ⋄ v←⟨c,s,i,b,hi,lo⟩ \
+        ⋄ ∧´⥊ v {∧´((𝕨+𝕩)≡𝕨+¨𝕩)∾(𝕨-𝕩)≡𝕨-¨𝕩}⌜ v";
+    assert_eq!(same(code), "1");
+    assert_eq!(same("⟨¯1⊑(5000⥊2147483647)+5000⥊1, ¯1⊑(5000⥊¯2147483648)-5000⥊1⟩"), "⟨ 2147483648 ¯2147483649 ⟩");
+}
+
+#[test]
 fn monadic_matches_serial_and_oracle() {
     for op in "- × ÷ ⋆ √ ⌊ ⌈ | ¬ +".split(' ') {
         for v in ["f", "j", "i", "s", "g"] {
