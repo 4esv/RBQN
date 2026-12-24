@@ -81,3 +81,47 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+
+  # First contact (#85). On a tag: what a stranger gets, the crate from crates.io and the binaries just
+  # attached to the release, so publish the crate before pushing the tag (or re-run this job after).
+  # On workflow_dispatch: the same checks on this checkout and this run's binaries.
+  install:
+    name: install ${{ matrix.what }} on ${{ matrix.os }}
+    needs: [build, release]
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { what: crate, os: ubuntu-latest }
+          - { what: binary, os: ubuntu-latest, file: rbqn-x86_64-unknown-linux-gnu }
+          - { what: binary, os: macos-latest, file: rbqn-aarch64-apple-darwin }
+          - { what: binary, os: macos-15-intel, file: rbqn-x86_64-apple-darwin }
+          - { what: binary, os: windows-latest, file: rbqn-x86_64-pc-windows-msvc.exe }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Expect the tag's version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: echo "EXPECT_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+      - name: Published
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: bench/stranger/install.sh ${{ matrix.what }} ${{ matrix.what == 'binary' && github.ref_name || '' }}
+
+      - uses: actions/download-artifact@v4
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') && matrix.what == 'binary' }}
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: This checkout
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        shell: bash
+        run: bench/stranger/install.sh ${{ matrix.what }} ${{ matrix.what == 'binary' && format('dist/{0}', matrix.file) || '--local' }}
