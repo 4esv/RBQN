@@ -87,22 +87,43 @@ impl std::ops::DerefMut for Vars {
 }
 
 /// Non-owning handle to a scope in the active chain (`current_sc` and its `psc`
-/// parents). Valid while the owning `Rc` chain is alive; `eval_bc` holds
-/// `current_sc` for the whole lifetime of the `pscs` vector that contains these.
+/// parents). Valid while the owning `Rc` chain is alive, which the `unsafe` constructor
+/// makes its caller promise: `eval_bc` holds `current_sc` for as long as it reads the
+/// `pscs` vector that contains these.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct ScRef(*const Scope);
 
 impl ScRef {
+    /// # Safety
+    /// The scope must outlive every use of the result and of its copies: some `Rc` to it
+    /// stays alive, and nothing takes `&mut Scope` (`Rc::get_mut`), until the last one.
+    ///
+    /// Safe code cannot make one, so it cannot read a freed scope (#127):
+    /// ```compile_fail,E0133
+    /// # use rbqn_vm::{block::Body, scope::{ScRef, Scope}};
+    /// let body = std::sync::Arc::new(Body::new(3, 0, 4, 2));
+    /// let rc = std::rc::Rc::new(Scope::new(body, None, 3, &[]));
+    /// let r = ScRef::new(&rc);
+    /// drop(rc);
+    /// let _ = r.var_am; // use after free
+    /// ```
+    /// With `unsafe` it compiles, and the promise is easy to keep here:
+    /// ```
+    /// # use rbqn_vm::{block::Body, scope::{ScRef, Scope}};
+    /// let body = std::sync::Arc::new(Body::new(3, 0, 4, 2));
+    /// let rc = std::rc::Rc::new(Scope::new(body, None, 3, &[]));
+    /// // Sound: `rc` lives longer than `r`.
+    /// let r = unsafe { ScRef::new(&rc) };
+    /// assert_eq!(r.var_am, 3);
+    /// ```
     #[inline(always)]
-    pub fn new(rc: &std::rc::Rc<Scope>) -> ScRef { ScRef(std::rc::Rc::as_ptr(rc)) }
+    pub unsafe fn new(rc: &std::rc::Rc<Scope>) -> ScRef { ScRef(std::rc::Rc::as_ptr(rc)) }
     /// Take a new strong reference (for closures that capture this scope).
     #[inline]
     pub fn to_rc(self) -> std::rc::Rc<Scope> {
-        // SAFETY: relies on the type-level contract that the Rc this ScRef was made from
-        // is still alive (so the pointer is a valid Rc<Scope> data pointer and the strong
-        // count is >= 1 before the increment). That contract is only a convention:
-        // `ScRef::new` is a safe fn, see #127.
+        // SAFETY: the pointer came from `Rc::as_ptr`, and the contract of `new` keeps an Rc
+        // to the scope alive, so the strong count is >= 1 before the increment.
         unsafe {
             std::rc::Rc::increment_strong_count(self.0);
             std::rc::Rc::from_raw(self.0)
@@ -114,11 +135,8 @@ impl std::ops::Deref for ScRef {
     type Target = Scope;
     #[inline(always)]
     fn deref(&self) -> &Scope {
-        // SAFETY: the Rc this ScRef was made from is still alive (type-level contract,
-        // which `ScRef::new` being a safe fn does not enforce, see #127), so
-        // the pointee is a valid Scope. A Scope is only mutated through `&mut` obtained
-        // via `Rc::get_mut` (unique owner), never while a ScRef exists, since ScRefs
-        // are cleared before `retry_scope` tests uniqueness.
+        // SAFETY: the contract of `new`: an Rc to the scope is alive, so the pointee is a
+        // valid Scope, and no `&mut Scope` exists.
         unsafe { &*self.0 }
     }
 }
@@ -811,7 +829,8 @@ mod tests {
     #[test]
     fn scref_deref_and_to_rc_keep_the_scope_alive() {
         let rc = root();
-        let r = ScRef::new(&rc);
+        // SAFETY: `rc` lives to the end of the test and is only read.
+        let r = unsafe { ScRef::new(&rc) };
         assert_eq!(r.var_am, 3);
         let strong = r.to_rc();
         assert_eq!(std::rc::Rc::strong_count(&rc), 2);

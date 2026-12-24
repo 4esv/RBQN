@@ -400,6 +400,7 @@ fn read(c: &Conv, buf: &[u8]) -> B {
                 // NOTE: a pointer result with a BQN element type is read up to a zero element (C string).
                 let addr = u64::from_le_bytes(buf[..8].try_into().unwrap()) as usize;
                 if addr == 0 { return bytes_to_list(bq, &[]); }
+                check_addr("string read", addr, 0);
                 let w = size_of(e);
                 let mut n = 0usize;
                 // SAFETY: NOT sound for arbitrary input, by design of •FFI: `addr` is a raw
@@ -467,6 +468,28 @@ fn offset_addr(p: &PtrObj, off: i64) -> usize {
     (p.addr as i64).wrapping_add(off.wrapping_mul(p.stride as i64)) as usize
 }
 
+/// No supported system maps anything below this address.
+const FIRST_PAGE: usize = 4096;
+
+/// `addr`, or a BQN error when no object of `len` bytes can be there: a null pointer (a C
+/// function's usual "no result"), an offset from one, or a range past the address space.
+/// Any other address is the BQN program's promise (#128).
+fn check_addr(op: &str, addr: usize, len: usize) -> usize {
+    if addr < FIRST_PAGE {
+        throw(format!("•FFI: {op} through a null pointer (address {addr})"));
+    }
+    if addr.checked_add(len).is_none_or(|end| end > isize::MAX as usize) {
+        throw(format!("•FFI: {op} outside the address space (address {addr})"));
+    }
+    addr
+}
+
+/// The address `off` strides from `p`. A null `p` is an error at any offset.
+fn target_addr(op: &str, p: &PtrObj, off: i64, len: usize) -> usize {
+    check_addr(op, p.addr, 0);
+    check_addr(op, offset_addr(p, off), len)
+}
+
 /// Pointer-object methods: 0 Read, 1 Write, 2 Add, 3 Sub, 4 Cast, 5 Field.
 pub fn ptr_call(id: usize, op: u8, w: Option<B>, x: B) -> B {
     rbqn_core::arrstore::region_escape(); // C code may keep a pointer
@@ -477,9 +500,10 @@ pub fn ptr_call(id: usize, op: u8, w: Option<B>, x: B) -> B {
     match op {
         0 => {
             let e = typed("Read");
-            let addr = offset_addr(&p, int_arg(x, "offset"));
+            let addr = target_addr("Read", &p, int_arg(x, "offset"), size_of(&e.ty));
             // SAFETY: NOT sound for arbitrary input, by design of •FFI: `addr` is the pointer
-            // object's address plus a BQN-supplied offset, and the caller must ensure
+            // object's address plus a BQN-supplied offset, checked only for null and for
+            // leaving the address space. The caller must ensure
             // size_of(elem) readable bytes there (as in CBQN's •FFI); see #128.
             let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, size_of(&e.ty)) };
             read(&e, bytes)
@@ -487,14 +511,14 @@ pub fn ptr_call(id: usize, op: u8, w: Option<B>, x: B) -> B {
         1 => {
             let e = typed("Write");
             let off = w.map_or(0, |w| int_arg(w, "offset"));
-            let addr = offset_addr(&p, off);
+            let addr = target_addr("Write", &p, off, size_of(&e.ty));
             let mut m = Marsh::default();
             let mut tmp = vec![0u8; size_of(&e.ty)];
             m.write(&e, x, &mut tmp);
             // NOTE: pointers written into C memory must outlive this call, so leak their buffers.
             std::mem::forget(m);
             // SAFETY: `tmp` is a live local Vec of tmp.len() bytes. The destination `addr` is
-            // NOT checked: the BQN caller must ensure tmp.len() writable bytes there that
+            // NOT checked beyond `target_addr`: the BQN caller must ensure tmp.len() writable bytes there that
             // do not overlap `tmp` (a fresh heap allocation, so overlap is impossible for
             // honest addresses), as in CBQN's •FFI; see #128.
             unsafe { std::ptr::copy_nonoverlapping(tmp.as_ptr(), addr as *mut u8, tmp.len()); }
@@ -542,7 +566,7 @@ pub fn ptr_call(id: usize, op: u8, w: Option<B>, x: B) -> B {
             };
             if n < 0 || n as usize >= fields.len() { throw("•FFI: Field index out of range"); }
             let i = n as usize;
-            make_ptr_obj(PtrObj { addr: p.addr + offs[i], elem: Some(fields[i].clone()), stride: p.stride })
+            make_ptr_obj(PtrObj { addr: p.addr.wrapping_add(offs[i]), elem: Some(fields[i].clone()), stride: p.stride })
         }
     }
 }
