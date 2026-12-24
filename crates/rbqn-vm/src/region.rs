@@ -29,8 +29,14 @@ std::thread_local! {
 #[inline]
 pub(crate) fn derived_born(id: u64) {
     if arrstore::region_active() {
-        DERIVED.with(|d| d.borrow_mut().push(id));
+        push(id);
     }
+}
+
+#[cold]
+#[inline(never)]
+fn push(id: u64) {
+    DERIVED.with(|d| d.borrow_mut().push(id));
 }
 
 /// Closes the region without freeing when the call unwinds.

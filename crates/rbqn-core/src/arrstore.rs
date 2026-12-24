@@ -208,8 +208,15 @@ std::thread_local! {
 #[inline(always)]
 fn region_log(event: usize) {
     if REGION_ON.with(|r| r.get()) {
-        REGION_LOG.with(|l| l.borrow_mut().push(event));
+        region_push(event);
     }
+}
+
+/// Out of line: `region_log` is inlined wherever an array is dropped.
+#[cold]
+#[inline(never)]
+fn region_push(event: usize) {
+    REGION_LOG.with(|l| l.borrow_mut().push(event));
 }
 
 /// The array at `a` is being dropped (called by `BqnArr::drop`).
